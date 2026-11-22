@@ -254,6 +254,10 @@ install -Dm 0644 "$PROJECT/device/powerdevilrc" "$ROOTFS/home/kali/.config/power
 # OTG：mainline 没有 Android 里那套「充电器检测 -> 拨 USB 角色」的胶水，
 # 用 userspace 桥接（mca 的 otg_plugin -> usb_role_switch）。见 docs/device-fixes.md。
 install -Dm 0755 "$PROJECT/device/piano-usbotg" "$ROOTFS/usr/local/bin/piano-usbotg"
+# DP alt-mode：pmic_glink_altmode 不按 modalias 自动加载，必须点名，否则扩展坞的
+# HDMI 永远协商不出 DP（UCSI 收不到 SVID 0xff01）。
+install -Dm 0644 "$PROJECT/device/90-piano-altmode.conf" "$ROOTFS/etc/modules-load.d/90-piano-altmode.conf"
+
 install -Dm 0644 "$PROJECT/device/piano-usbotg.service" "$ROOTFS/etc/systemd/system/piano-usbotg.service"
 install -d "$ROOTFS/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/piano-usbotg.service \
