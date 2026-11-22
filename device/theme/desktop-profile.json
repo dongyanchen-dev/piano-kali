@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "capturedAtUTC": "2026-11-15T15:36:34+00:00",
+  "capturedAtUTC": "2026-11-21T12:33:13+00:00",
   "platform": {
     "device": "sheng",
     "architecture": "arm64",
@@ -11,13 +11,19 @@
       "fonts-noto-cjk": "1:20240730+repack1-1",
       "fonts-noto-core": "20201225-6",
       "fonts-roboto": "2:3.016-1",
-      "kwin-wayland": "4:6.7.4-2+b1",
+      "kwin-wayland": "4:6.7.4-2+sheng1",
+      "libpowerdevilcore2:arm64": "4:6.7.4-2+sheng5",
       "libqt6core6t64:arm64": "6.11.2+dfsg-5",
       "plasma-desktop": "4:6.7.4-1+b1",
-      "plasma-workspace": "4:6.7.4-2",
+      "plasma-workspace": "4:6.7.4-2+sheng1",
+      "powerdevil": "4:6.7.4-2+sheng5",
+      "powerdevil-data": "4:6.7.4-2+sheng5",
+      "sheng-desktop-edit-policy": "1.0-1",
+      "sheng-dock-fix": "1.3-2",
       "sheng-futo-keyboard": "0.3.0-3",
-      "sheng-msime-integration": "0.2.1-8",
-      "sheng-tablet-controls": "1.0-5"
+      "sheng-msime-integration": "0.2.1-11+native1",
+      "sheng-tablet-controls": "1.0-8+native1",
+      "xiaomi-mipps-auth": "0.21+sheng1"
     }
   },
   "kconfig": {
@@ -58,56 +64,70 @@
       },
       "Wayland": {
         "InputMethod": "/usr/share/applications/sheng-msime-fcitx5.desktop",
-        "VirtualKeyboardEnabled": "true"
+        "VirtualKeyboardMode": "0"
+      },
+      "Effect-Kscreen": {
+        "Duration": "1"
+      },
+      "Plugins": {
+        "kscreenEnabled": "false"
       }
     },
     "kscreenlockerrc": {
       "Daemon": {
         "Autolock": "true",
         "LockGrace": "0",
-        "Timeout": "60"
+        "Timeout": "1"
       },
       "Greeter": {
         "WallpaperPlugin": "org.kde.image"
       }
     },
     "powerdevilrc": {
+      "BatteryManagement": {
+        "BatteryLowLevel": "10",
+        "BatteryCriticalLevel": "5",
+        "BatteryCriticalAction": "1"
+      },
+      "ShengPower": {
+        "SyncLockTimeout": "true"
+      },
       "AC][SuspendAndShutdown": {
-        "PowerButtonAction": "32",
-        "PowerDownAction": "8",
+        "PowerButtonAction": "64",
+        "PowerDownAction": "16",
         "SleepMode": "1",
         "AutoSuspendAction": "0",
-        "AutoSuspendIdleTimeoutSec": "3600"
+        "AutoSuspendIdleTimeoutSec": "60"
       },
       "Battery][SuspendAndShutdown": {
-        "PowerButtonAction": "32",
-        "PowerDownAction": "8",
+        "PowerButtonAction": "64",
+        "PowerDownAction": "16",
         "SleepMode": "1",
-        "AutoSuspendAction": "1",
-        "AutoSuspendIdleTimeoutSec": "1800"
+        "AutoSuspendAction": "0",
+        "AutoSuspendIdleTimeoutSec": "60"
       },
       "LowBattery][SuspendAndShutdown": {
-        "PowerButtonAction": "32",
-        "PowerDownAction": "8",
+        "PowerButtonAction": "64",
+        "PowerDownAction": "16",
         "SleepMode": "1",
         "AutoSuspendAction": "1",
-        "AutoSuspendIdleTimeoutSec": "1800"
+        "AutoSuspendIdleTimeoutSec": "300"
       },
       "AC][Display": {
         "TurnOffDisplayWhenIdle": "true",
-        "TurnOffDisplayIdleTimeoutSec": "3600",
+        "TurnOffDisplayIdleTimeoutSec": "60",
         "TurnOffDisplayIdleTimeoutWhenLockedSec": "0",
         "LockBeforeTurnOffDisplay": "true"
       },
       "Battery][Display": {
         "TurnOffDisplayWhenIdle": "true",
-        "TurnOffDisplayIdleTimeoutSec": "1800",
+        "TurnOffDisplayIdleTimeoutSec": "60",
         "TurnOffDisplayIdleTimeoutWhenLockedSec": "0",
         "LockBeforeTurnOffDisplay": "true"
       },
       "LowBattery][Display": {
         "TurnOffDisplayWhenIdle": "true",
-        "TurnOffDisplayIdleTimeoutSec": "1800",
+        "TurnOffDisplayIdleTimeoutSec": "60",
         "TurnOffDisplayIdleTimeoutWhenLockedSec": "0",
         "LockBeforeTurnOffDisplay": "true"
       }
@@ -121,7 +141,7 @@
       "alignment": "center",
       "lengthMode": "fit",
       "maximumLength": 1100,
-      "minimumLength": 1,
+      "minimumLength": 10,
       "floating": true,
       "applets": [
         {
@@ -717,11 +737,10 @@
         "org.kde.plasma.battery#1",
         "luisbocanegra.panel.colorizer#1",
         "org.kontrol.center#1",
-        "org.sheng.panel-style#1"
-      ],
-      "detachedApplets": [
+        "org.sheng.panel-style#1",
         "org.kde.plasma.digitalclock#1"
-      ]
+      ],
+      "detachedApplets": []
     },
     {
       "kind": "desktop",
@@ -743,8 +762,8 @@
           }
         },
         {
-          "role": "org.sheng.desktop-gesture#1",
-          "plugin": "org.sheng.desktop-gesture",
+          "role": "org.sheng.desktopeditpolicy#1",
+          "plugin": "org.sheng.desktopeditpolicy",
           "settings": {}
         }
       ],

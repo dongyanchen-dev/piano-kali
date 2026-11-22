@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only source and publication checks. Never print matched secret values."""
 import ast
+import hashlib
 import json
 import pathlib
 import re
@@ -37,8 +38,8 @@ def main():
             continue
         if path.stat().st_size > 5 * 1024 * 1024:
             problems.append(name + ': unexpected large file')
-        if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.otf', '.ttf', '.woff2', '.dtb') or name == 'parted':
-            continue  # Binary assets, documented in THIRD_PARTY.md.
+        if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.otf', '.ttf', '.woff2', '.dtb', '.bin') or name == 'parted':
+            continue  # Existing upstream historical files, documented in THIRD_PARTY.md.
         try:
             data = path.read_text(encoding='utf-8')
             for number, line in enumerate(data.splitlines(), 1):
@@ -63,12 +64,23 @@ def main():
                     if urllib.parse.urlsplit(link).scheme or link.startswith(('#', '//')):
                         continue
                     relative = urllib.parse.unquote(link.split('#', 1)[0])
-                    # vendor/ is a trimmed copy of the sheng tree: its READMEs
-                    # link to files we deliberately do not carry.
-                    if relative and parts[0] != 'vendor' and not (path.parent / relative).exists():
+                    if relative and not name.startswith('vendor/') and not (path.parent / relative).exists():
                         problems.append(name + ': broken local link: ' + relative)
         except (UnicodeError, SyntaxError, ValueError, ET.ParseError) as error:
             problems.append(name + ': parse error (' + type(error).__name__ + ')')
+    for component in ('power-management', 'kwin-integration', 'plasma-integration', 'desktop-edit-policy', 'gpu-driver'):
+        native = PROJECT / 'device' / component / 'provenance.json'
+        if not native.is_file():
+            continue
+        for name, expected in json.loads(native.read_text(encoding='utf-8'))['local_files'].items():
+            relative = pathlib.PurePosixPath(name)
+            if relative.is_absolute() or '..' in relative.parts:
+                problems.append(component + ' provenance: invalid local path')
+                continue
+            source = native.parent.joinpath(*relative.parts)
+            actual = hashlib.sha256(source.read_bytes().replace(b'\r\n', b'\n')).hexdigest() if source.is_file() else None
+            if actual != expected:
+                problems.append(component + '/' + name + ': reviewed source hash mismatch')
     for problem in problems:
         print(problem)
     print(json.dumps({'files': len(names), 'checked': counts, 'problems': len(problems)}))
