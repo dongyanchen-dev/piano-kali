@@ -216,6 +216,7 @@ install -Dm 0644 "$PROJECT/device/60-piano-input-video.rules" \
     "$ROOTFS/etc/udev/rules.d/60-piano-input-video.rules"
 install -Dm 0755 "$PROJECT/device/piano-lid-watch" "$ROOTFS/usr/local/bin/piano-lidwatch"
 install -Dm 0755 "$PROJECT/device/piano-touch-reset" "$ROOTFS/usr/local/bin/piano-touch-reset"
+install -Dm 0755 "$PROJECT/device/piano-gpu" "$ROOTFS/usr/local/bin/piano-gpu"
 install -Dm 0755 "$PROJECT/device/piano-restart-touch" "$ROOTFS/usr/local/bin/piano-restart-touch"
 install -Dm 0644 "$PROJECT/device/piano-thp-override.conf" \
     "$ROOTFS/etc/systemd/system/piano-thp.service.d/override.conf"

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""GPU 占用估算（msm 驱动不导出 gpu_busy_percentage，只能靠频率代理）。
+
+原理：msm 的 GPU devfreq 用 simple_ondemand 调速，频率跟着负载走。以 0.25 s 的
+间隔采样 cur_freq，统计各档位占比，再按「频率 / 最高频率」加权得到一个归一化的
+算力占用百分比。它不是硬件 busy 计数器，但同一台机器上横向比较足够用。
+
+用法：
+    piano-gpu            采 10 秒
+    piano-gpu -s 30      采 30 秒
+    piano-gpu -w         持续刷新（类似 top，Ctrl-C 退出）
+"""
+import argparse
+import pathlib
+import time
+
+DEV = pathlib.Path('/sys/class/devfreq/3d00000.gpu')
+
+
+def read(name, default=None):
+    try:
+        return int((DEV / name).read_text().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def sample(seconds, interval=0.25):
+    counts = {}
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        freq = read('cur_freq')
+        if freq:
+            counts[freq] = counts.get(freq, 0) + 1
+        time.sleep(interval)
+    return counts
+
+
+def report(counts, max_freq):
+    total = sum(counts.values())
+    if not total:
+        print('no samples')
+        return
+    weighted = sum(f * n for f, n in counts.items()) / total
+    load = 100.0 * weighted / max_freq
+    print(f'  平均频率 {weighted / 1e6:.0f} MHz / 上限 {max_freq / 1e6:.0f} MHz'
+          f'   ≈ 算力占用 {load:.0f}%')
+    top = max(counts.values())
+    for freq, n in sorted(counts.items(), reverse=True):
+        bar = '█' * max(1, round(20 * n / top))
+        print(f'  {freq / 1e6:>6.0f} MHz  {100.0 * n / total:>5.1f}%  {bar}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Estimate piano GPU load from devfreq.')
+    parser.add_argument('-s', '--seconds', type=float, default=10.0)
+    parser.add_argument('-w', '--watch', action='store_true')
+    args = parser.parse_args()
+    if not DEV.is_dir():
+        raise SystemExit(f'{DEV} not found: is the msm GPU devfreq present?')
+    max_freq = read('max_freq')
+    if args.watch:
+        while True:
+            print(f'--- {time.strftime("%H:%M:%S")} 当前 {read("cur_freq") / 1e6:.0f} MHz')
+            report(sample(3.0), max_freq)
+    else:
+        report(sample(args.seconds), max_freq)
+
+
+if __name__ == '__main__':
+    main()
