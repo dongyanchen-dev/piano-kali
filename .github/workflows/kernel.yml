@@ -431,16 +431,22 @@ jobs:
           mkdir -p ../out/modules
           cp arch/arm64/boot/Image ../out/
           make -s LLVM=1 kernelrelease > ../out/kernel-release
-          # v4l2loopback is out-of-tree; the camera daemon needs it.
+          # v4l2loopback 是树外模块，相机守护进程（piano-camerad）要用它。
+          # 以前这段是静默失败：clone/make 都带 || true，产物还拷到了错的位置，
+          # 结果镜像里一直没有 v4l2loopback.ko。现在失败即让构建失败。
           KREL=$(cat ../out/kernel-release)
-          KDIR=$PWD make -s LLVM=1 modules_prepare || true
-          git clone -q --depth 1 https://github.com/umlaeute/v4l2loopback ../v4l2loopback || true
-          if [ -d ../v4l2loopback ]; then
-            make -s -C ../v4l2loopback KERNEL_DIR=$PWD \
-              modules 2>&1 | tail -5 || echo '::warning::v4l2loopback build failed'
-            find ../v4l2loopback -name 'v4l2loopback.ko' -exec cp {} ../out/modules/ \; 2>/dev/null || true
-            ls -l ../out/modules/ | head -5
-          fi
+          make -s LLVM=1 modules_prepare
+          rm -rf ../v4l2loopback
+          git clone -q --depth 1 --branch v0.13.2 \
+            https://github.com/umlaeute/v4l2loopback ../v4l2loopback
+          make -C ../v4l2loopback KERNEL_DIR="$PWD" LLVM=1 modules \
+            2>&1 | tee ../out/v4l2loopback-build.log | tail -5
+          test -n "$(find ../v4l2loopback -name 'v4l2loopback.ko' -print -quit)"
+          install -Dm 0644 ../v4l2loopback/v4l2loopback.ko \
+            "../out/modules/lib/modules/$KREL/extra/v4l2loopback.ko"
+          install -Dm 0644 ../v4l2loopback/v4l2loopback.ko \
+            "../out/v4l2loopback.ko"
+          ls -l "../out/modules/lib/modules/$KREL/extra/"
           cat ../out/kernel-release
           cp .config ../out/config
           # Preserve the generic filename consumed by scripts/mk-bootimg.sh;
