@@ -127,3 +127,27 @@ systemd 常驻（`piano-usbotg.service`）。**注意这一步还没在真机上
 要用 USB adb，得重编内核开 `CONFIG_USB_CONFIGFS_F_FS`，再自己弄一个 `adbd`
 （Kali 源里没有，只能从 android-tools 源码编）。在那之前，进 Kali 只能走
 Wi-Fi SSH（`kali/kali`，22 端口）。
+
+### HDMI / DisplayPort over USB-C（还没实测）
+
+一开始以为缺驱动，实际查下来**该有的都在**：
+
+```
+/sys/bus/platform/devices/af54000.displayport-controller → msm-dp-display  ✅ 已绑定
+/sys/bus/i2c/devices/6-0042  name=dio4485               → fsa4480 驱动      ✅ 已绑定
+DT: displayport-controller@af54000  compatible="qcom,sm8750-dp","qcom,sm8650-dp"，status=okay
+DT: typec-mux@42  compatible="dioo,dio4485"，mode-switch + orientation-switch
+```
+
+`/sys/class/typec/port0/` 下暂时没有 `port0.0`（alt-mode 子设备）、`card1-DP-1` 显示
+`disconnected`——**没插 DP 接收端时这是正常状态**，不能当成故障证据。
+
+真正待验的是：插上带 HDMI 的扩展坞后，UCSI（`ucsi_glink`）会不会把 DP SVID
+（0xff01）转给 mux。要看的三个点：
+
+1. `/sys/class/typec/port0/port0.0` 是否出现
+2. `dmesg | grep -i msm-dp`（DP 控制器有没有开始 link training）
+3. `cat /sys/class/drm/card1-DP-1/status` 是否从 `disconnected` 变 `connected`
+
+若第 1 点始终没有，问题在 UCSI 的 alt-mode 上报，需要动内核（vendor UCSI 的 SVID
+处理），不是 DT 的事。
