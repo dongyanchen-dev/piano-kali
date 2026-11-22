@@ -1,0 +1,13 @@
+[Unit]
+Description=piano power policy (tablet powerdevil profile + low-battery guard)
+After=plasma-powerdevil.service
+PartOf=plasma-workspace.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/piano-power-policy
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=plasma-workspace.target

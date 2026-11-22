@@ -220,6 +220,12 @@ install -Dm 0755 "$PROJECT/device/piano-gpu" "$ROOTFS/usr/local/bin/piano-gpu"
 install -Dm 0755 "$PROJECT/device/piano-restart-touch" "$ROOTFS/usr/local/bin/piano-restart-touch"
 install -Dm 0644 "$PROJECT/device/piano-thp-override.conf" \
     "$ROOTFS/etc/systemd/system/piano-thp.service.d/override.conf"
+# 我们自己的电源策略（上游那套 PowerDevil 补丁只认 sheng 6S Pro，piano 被门控跳过）
+install -Dm 0755 "$PROJECT/device/power-management/piano-power-policy" "$ROOTFS/usr/local/bin/piano-power-policy"
+install -Dm 0644 "$PROJECT/device/power-management/piano-power-policy.service" \
+    "$ROOTFS/home/kali/.config/systemd/user/piano-power-policy.service"
+ln -sf /home/kali/.config/systemd/user/piano-power-policy.service \
+    "$ROOTFS/home/kali/.config/systemd/user/plasma-workspace.target.wants/piano-power-policy.service"
 install -Dm 0644 "$PROJECT/device/piano-lid.service" "$ROOTFS/home/kali/.config/systemd/user/piano-lid.service"
 install -d "$ROOTFS/home/kali/.config/systemd/user/plasma-workspace.target.wants"
 ln -sf /home/kali/.config/systemd/user/piano-lid.service \

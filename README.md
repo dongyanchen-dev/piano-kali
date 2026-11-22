@@ -135,6 +135,26 @@ bash flash-piano.sh --serial <SERIAL> --dir . --yes
 
 细节和踩坑记录在 [docs/device-fixes.md](docs/device-fixes.md)。
 
+## 电源管理（我们自己的方案）
+
+piano 是移动 SoC，**没有 `platform_profile`**——`power-profiles-daemon` 装上也只会跑
+`placeholder` 驱动（只有 balanced / power-saver 两个空档位）。X Elite 那类笔记本能
+用 PPD，是因为 EC 提供了档位接口，手机上没有。
+
+所以真正干活的是 `device/power-management/piano-power-policy`（用户级服务）：
+
+| 场景 | 变暗 | 熄屏 | 挂起 |
+|---|---|---|---|
+| 交流供电 | 300 s | 900 s | 1800 s |
+| 电池 | 120 s | 300 s | 900 s |
+
+熄屏即锁屏（kscreenlocker `Timeout` 与熄屏对齐），低电 15% 提醒、5% 挂起（充电时不动作，
+双电芯取较低的一只）。原值快照在 `~/.local/state/piano-power-policy/original.json`。
+
+电池保养（可选）：`device/power-management/90-piano-charge-limit.rules` 是一份默认全注释
+的 udev 规则，取消注释并把 `/etc/udev/rules.d/` 装上，就能把充电上限钉在 80%
+（写 `bq27z561-*` 的 `charge_control_end_threshold`）。
+
 ## 已知限制
 
 - **ToDesk 窗口闪烁未解决**：已排除 XWayland、软件渲染、ARGB/SHM、合成器；逐帧抓取显示空闲时像素完全不变，只在真实远程会话中出现。
