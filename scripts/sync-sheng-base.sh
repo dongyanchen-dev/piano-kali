@@ -67,7 +67,8 @@ src, dst, exclude_file = sys.argv[1], sys.argv[2], sys.argv[3]
 excluded = []
 for line in open(exclude_file):
     line = line.strip()
-    if line and not line.startswith('#'):
+    line = line.split('#', 1)[0].strip()
+    if line:
         excluded.append(line.rstrip('/'))
 
 # The Kali layer is copied VERBATIM. Do not rewrite identifiers: names like
@@ -95,8 +96,6 @@ for root, dirs, files in os.walk(src):
             shutil.copy2(full, target)
             copied += 1
             continue
-        out = []
-        for line in text.split('\n'):
         new = text
         if os.path.exists(target) and open(target, encoding='utf-8').read() == new:
             continue

@@ -61,9 +61,11 @@ Windows 使用 256 MB 分块，部分写入可能较久。保留 `flash-record.j
 PIN 先读 [驱动说明](../device/keyboard-driver/README.md)：
 
 - 精确内核源码 `ianchb/sm8550-mainline@87ac0f2347eb433933841e6854950dd90e96e6b2`、运行内核配置和 Clang 21.1.8-13；在源码根应用驱动 patch，执行 `make LLVM=-21 olddefconfig prepare modules_prepare`，编译相应模块。
+- 当前提供 `sudo python3 scripts/build-pin-driver.py` 自动下载验哈希、准备精确配置并在独立目录应用两个补丁，编译1.3.1模块；它检查83个既有导入、原内核导出和vermagic，不会加载或刷写。具体要求见驱动README。
 - `CONFIG_MODVERSIONS=n` 仍需匹配导出符号/配置。没有完整的精确构建树与符号表时不能强行加载；本仓库目前没有一键重建该模块的完整工具链封装。
 - 认证使用 `ianchb/sheng_devauth@bac03b5bcfefa1467ebad490edd910a6cef8a207`，应用 [service-fixes.patch](../device/keyboard-auth/service-fixes.patch)，遵循上游构建并链接其授权的依赖。
 - `bash scripts/build-dock-fix-package.sh MODULE AUTH_BINARY "$PWD" out/packages` **仅打包已编译、已验 ABI 的产物**。安装后用 `modinfo`/服务状态及真实输入验收，不重绑整条 I²C/TEE 链路。二进制依赖许可需另行确认。
+- 当前包为 `sheng-dock-fix_1.3-2_arm64.deb`。增量使用 `sudo python3 scripts/install-pin-driver.py PACKAGE --reload`，只卸载/重载PIN并检查电池提供者实例保留；不加 `--reload` 等下次正常启动。不要用 `modprobe -r` 连带卸载 `qcom_battmgr`，否则电池重建可能误报0%。
 
 热点后端已在基础镜像安装，SSID/随机新密码位于 `/etc/sheng-hotspot/`，不会从本仓库获取作者密码。`sudo systemctl start sheng-hotspot.service` 开启，`stop` 关闭；本地查看 `/etc/sheng-hotspot/access.txt`，不要提交该文件。热点使用 `sheng-ap` 虚拟 AP、hostapd、dnsmasq 和专用 nftables 表，保留原 wlan 上网连接。默认关闭，必须用另一设备连接并确认互联网访问。
 
@@ -78,32 +80,41 @@ bash scripts/build-hotspot-panel-package.sh /path/to/org.kde.plasma.networkmanag
 ### 2. 任务效果、原生三指切窗
 
 ```bash
-sudo apt-get install -y build-essential pkg-config libinput-dev libudev-dev
-mkdir -p out/bin out/packages
-g++ -std=c++17 -O2 -Wall -Wextra -Werror device/recents/gesture-bridge.cpp \
-  -o out/bin/sheng-task-gestures $(pkg-config --cflags --libs libinput libudev)
-python3 device/recents/build-device-package.py out/bin/sheng-task-gestures out/packages/sheng-task-gestures_1.0-1_arm64.deb
-sudo apt-get install ./out/packages/sheng-task-gestures_1.0-1_arm64.deb
+# 在匹配ARM64环境构建原生KWin，保留当前会话。
+python3 scripts/prepare-kwin-native.py
+sudo apt-get build-dep --no-install-recommends ./out/kwin-native-source
+bash scripts/build-kwin-native.sh
+bash scripts/test-kwin-native.sh
 python3 scripts/build-task-cards.py --install
 python3 device/recents/install-native-tabbox.py
 ```
 
-任务效果构建器打印带源码散列的新插件 ID 和启用命令，按其输出以当前用户启用；升级先停用旧 ID，不能同时加载多个副本。停用原生 Overview，避免手势/Meta+W 冲突；系统设置中保留一个虚拟桌面，将其他桌面的窗口先归并后删除桌面。切窗桥接服务、udev、D-Bus 降权路径针对 `kali`/UID 1000，其他用户需要一起修改。独立三指上下没有动作；进入 Alt+Tab 后才允许四向选择。
+任务效果构建器打印带源码散列的新插件 ID 和启用命令，按其输出以当前用户启用；升级先停用旧 ID，不能同时加载多个副本。停用原生 Overview，避免手势/Meta+W 冲突；系统设置中保留一个虚拟桌面，将其他桌面的窗口先归并后删除桌面。旧三指桥接器已删除；手势直接进入合成器现有TabBox。独立三指上下没有动作；进入 Alt+Tab 后才允许四向选择。
 
 ### 3. 桌面策略与隐私
 
 ```bash
+python3 scripts/prepare-plasma-native.py
+sudo apt-get build-dep --no-install-recommends ./out/plasma-native-source
+bash scripts/build-plasma-native.sh
+# 使用刚构建的KWin SDK，不替换当前运行中的合成器。
+mkdir -p out/kwin-sdk out/bin out/packages
+dpkg-deb -x out/kwin-dev_6.7.4-2+sheng1_arm64.deb out/kwin-sdk
+dpkg-deb -x out/libkwin6_6.7.4-2+sheng1_arm64.deb out/kwin-sdk
+CMAKE_PREFIX_PATH="$PWD/out/kwin-sdk/usr" bash scripts/build-desktop-touch-guard.sh
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror device/privacy/device-guard.c -o out/bin/sheng-privacy-bpf
 sudo out/bin/sheng-privacy-bpf probe
-python3 device/desktop-policy/build-device-package.py out/bin/sheng-privacy-bpf out/packages/sheng-tablet-controls_1.0-6_arm64.deb
-sudo apt-get install ./out/packages/sheng-tablet-controls_1.0-6_arm64.deb
+python3 device/desktop-policy/build-device-package.py out/bin/sheng-privacy-bpf out/packages/sheng-tablet-controls_1.0-8+native1_arm64.deb --touch-guard-build out/build-desktop-touch-guard
+# 新包依赖原生KWin/Plasma；先准备全部匹配包及回退，再安排正常重新登录。
 ```
 
-包安装用户会话服务、隐私过滤器及桌面手势部件；还需将 `org.sheng.desktop-gesture` 添加到桌面，并加载上一步 KWin 效果（其 `DesktopPolicy.qml` 通知最大化/全屏）。Dock 按 `ShengThemeRole=dock` 或底部任务面板识别，不依赖作者面板 ID。
+包安装隐私过滤器、一次性布局工具及指向原生plasmashell的激活入口。Dock显隐直接运行在 [Plasma Shell C++](../device/plasma-integration/README.md)，桌面上滑由原生guard负责；旧Python服务、QML手势部件及任务效果中的Dock发布器已移除。Dock按 `ShengThemeRole=dock` 识别，不依赖作者面板ID。
 
-使用当前 Linexin Dock/抽屉时，先完成下面的主题面板，再按[抽屉专用说明](DESKTOP_DRAWER.md)构建启动器、运行迁移助手和编译原生桌面触控插件；助手自动添加手势部件、备份和迁移固定项。原生插件必须与当前 KWin/Qt ABI 匹配，它同时负责防框选和真正全屏抽屉上的 Dock 叠层；仅安装 QML 不够。
+使用当前 Linexin Dock/抽屉时，先完成下面的主题面板，再按[抽屉专用说明](DESKTOP_DRAWER.md)构建启动器、运行迁移助手和编译原生桌面触控插件；助手删除旧手势部件实例、备份和迁移固定项。原生插件必须与当前 KWin/Qt ABI 匹配，它同时负责防框选和真正全屏抽屉上的 Dock 叠层；仅安装 QML 不够。
 
 隐私开关默认为允许访问；先读 [拦截范围](../device/privacy/README.md)。root 运行 `/usr/libexec/sheng-privacyctl off` 可恢复；本地活跃用户通过 `sheng-privacy on/off` 请求有限权限。冻结既有采集进程可能暂停整个相关应用，验收使用测试进程。
+
+触屏防误入编辑使用[桌面原生策略](../device/desktop-edit-policy/README.md)，同时覆盖布局触摸与部件的合成鼠标长按入口。编译并打包 `sheng-desktop-edit-policy 1.0-1` 后安装，可在当前Plasma中加载，无须为此退出用户会话。
 
 ### 4. 控制中心
 
@@ -136,6 +147,26 @@ Burp 官方安装及 6 GiB/170%/OpenGL 参数见 [burp-tablet.md](burp-tablet.md
 
 实验 [FUTO Linux 移植](../device/futo-keyboard/README.md)需要用 `--futo-ui` 构建并安装 `sheng-msime-integration 0.2.1-8`，再编译原生英文词典/候选模块、准备原版图标/字体/布局并执行用户级 setup。核心 UI/UX 通过 Rust 原生渲染；FUTO 的非商业 Source First 许可、实际范围与回退单独记录。未移植完整 Android 应用、滑行或语音，不替换水杉中文引擎。不要将仅打包 `.deb` 等同于已完成 C++ 构建。
 
+### 7. 小米 MiPPS 充电认证
+
+基础镜像没有自动安装该服务，按 [MiPPS 部署说明](../device/charging/README.md)准备固定源码、测试、打包并增量安装 `xiaomi-mipps-auth 0.21+sheng1`。先核对匹配的内核私有接口、备份旧服务/规则，并验证 Wi-Fi SSH；认证过程可能切换 USB 数据角色。实际启用应已取得部署授权，不直接写认证成功标志或放宽温控/限流。
+
+本机原装适配器初次认证及重新拔插后的自动认证均通过；固件120W上限不等于实测持续功率。服务由udev触发、执行后退出，`inactive/dead` 配合 `Result=success` 属正常；回退停止并卸载增量包，不重绑PMIC。原始认证材料与完整用户日志不导出。
+
+### 8. 原生PowerDevil电源适配
+
+按[原生电源说明](../device/power-management/README.md)从固定Debian/KDE 6.7.4-2源码构建 `4:6.7.4-2+sheng5`，保留发行版补丁并回移KDE亮度恢复修复；运行6组原生CTest及1组隔离亮度回归测试。用 `scripts/install-power-management.py` 安装匹配的核心库、PowerDevil和data包；只重启PowerDevil，不退出会话。安装器备份原deb及电源/锁屏/kwinrc配置，停用已知旧桌面恢复钩子，并检查电池提供者未被卸载。原生组件关闭DPMS渐黑特效，将关屏和锁屏激活等待减至1ms调度最小值；受保护的短按动作经原生DPMS直接关屏并锁定，亮度恢复保留用户设定值，其他动画及后台策略保留。
+
+运行时低电量策略、档位锁屏时间同步及显示恢复在PowerDevil C++进程内执行。普通插电/离电不自动挂起；只有10%低电量档闲置5分钟挂起，保留5%临界保护。挂起模式需实机恢复验收后选择，不把内核列出deep当作通过；基础镜像的配置兼容工具不能代替这个原生增量。
+
+### 9. Mesa 用户态 GPU 驱动
+
+按 [GPU 驱动说明](../device/gpu-driver/README.md)准备固定 Mesa 26.3.1 和 Kali 打包规则，
+在 ARM64 Linux 构建、运行上游测试。先解包整套新库做 Freedreno/Turnip/Zink 离屏读回测试，
+再由安装器备份原包并通过一次 APT 事务安装。保留主线内核和匹配 PIN 模块，
+不全局改用 Zink，不重启用户会话；正常重新登录后桌面合成器才加载新版。
+基础镜像的软件源安装不等同于此源码增量。
+
 ## 回退与故障定位
 
 | 层 | 诊断/回退 |
@@ -144,7 +175,7 @@ Burp 官方安装及 6 GiB/170%/OpenGL 参数见 [burp-tablet.md](burp-tablet.md
 | PIN | 查看 `modinfo`、`journalctl -u sheng-devauth`、只读握手计数；卸载修复包后重装匹配原内核包，不能只删除唯一模块 |
 | 热点 | `journalctl -u sheng-hotspot`、`iw dev`、专用 nft 表；停服务后重新测试原 wlan 上网，勿 flush 全局防火墙 |
 | 网络 applet | 卸载补丁并重装匹配 plasma-nm，下一次会话加载原版 |
-| 三指 | 停止 `sheng-task-gestures`，停用本 KWin 效果并恢复备份；bridge 退出会释放虚拟 Alt |
+| 三指 | 新版在原生KWin中处理；回退匹配deb和自己的配置，下次正常登录加载 |
 | 隐私 | `sudo /usr/libexec/sheng-privacyctl off`，核对冻结进程恢复后再卸载 |
 | 桌面 | 使用自己部署前的备份恢复；作者 `restore.py` 的备份路径不适用于新设备 |
 
