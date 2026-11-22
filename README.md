@@ -74,6 +74,17 @@ fast_only   false
 
 产物：`Image`、`config`、`dtb-prepared/piano-boot.dtb`（+ manifest）、`modules/`、`kernel-release`。
 
+### 内核里的两项 GPU 修复（PR #1，已合并）
+
+`kernel/patches/0001-msm-signal-completed-hw-fences.patch`、`0002-msm-block-active-reclaim-only-in-kswapd.patch`：
+
+- 已完成 hw_fence 在中断里直接 signal，不再等 `retire_submits()` 逐个回收——
+  对应 dmesg 里 `adreno_gmu … delay in fenced register write` 那条长延迟。
+- 只有 kswapd 才允许为活动 BO 阻塞；直接回收（常发生在合成器任务里）不再等满 10 jiffies。
+
+完整编译已通过（run `45000509469`，产物 37 MB，ABI `-piano9`），但**设备还没换成这个内核**：
+真机仍跑 `7.4.0-rc3-piano8+`。方法与回退见 [GPU-RECLAIM.md](docs/GPU-RECLAIM.md)。
+
 > ⚠️ `kernel.yml` 里有一道闸：DTB manifest 的 `status` 必须以 `OFFLINE_OVERLAY_VERIFIED` 开头，
 > 否则构建会在 “overlay simulation did not verify” 处失败。改 `prepare-boot-dtb.py` 时别动前缀。
 
