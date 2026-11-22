@@ -15,7 +15,7 @@
 | 触摸 | ✅ 含合盖/DPMS 恢复 | `piano-thp` + BOE 标定（`invert_y`） |
 | 四扬声器 | ✅ 声道正确 | 实测 TDM 槽位 `0=左上 1=左下 2=右上 3=右下`，用 ALSA route + PipeWire adapter 上混 |
 | Wi-Fi / 蓝牙 | ✅ | ath12k；BT 地址由序列号派生（出厂 MAC 在 persist 分区，Kali 读不到） |
-| 充电 | ✅ 实测 16.7 W | 厂商 `mca` / `sc8541` 栈在跑，OTG boost 也走它 |
+| 充电 | ✅ PD / PD_PPS / MiPPS | 运行态 `xiaomi-mca-usb` 报 `PD PD_PPS`；dmesg 有 `MiPPS adapter 0000ad62 authenticated`，之后 `PD_PPS: charge current 3200 mA / input limit 1600 mA at 9 V`，实测 16.7 W。厂商 `mca`/`sc8541` 栈，OTG boost 同源 |
 | USB OTG 主机 | ✅ 机制验证 | `echo host` 到 `usb_role_switch` 后 xHCI 注册出 usb1/usb2；自动化见 `piano-usbotg` |
 | USB-C DP alt-mode | ⚠️ 未实测 | DP 控制器绑 `msm-dp-display`、`dio4485` 绑 `fsa4480` 都正常，缺的是插坞验证 |
 | 远程桌面 | ✅ | `krdp-piano.service` 监听 :3389；ToDesk 打过 libdbus 符号补丁后可用（窗口闪烁未解决） |
