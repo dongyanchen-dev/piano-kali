@@ -109,6 +109,7 @@ chroot "$ROOTFS" apt-get install -y --no-install-recommends \
     e2fsprogs kmod qrtr-tools rmtfs tqftpserv bluez libkscreen-bin \
     systemd-timesyncd util-linux-extra zstd systemd-zram-generator \
     alsa-utils alsa-ucm-conf rtkit powerdevil plasma-pa hostapd kdialog \
+    gvfs-backends \
     fcitx5 fcitx5-frontend-qt6 fcitx5-chinese-addons fcitx5-config-qt \
     xdg-desktop-portal xdg-desktop-portal-kde dbus-x11 \
     device-tree-compiler dracut libpam-modules openssl
