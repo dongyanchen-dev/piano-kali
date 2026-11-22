@@ -148,7 +148,7 @@ def main():
     if unexpected:
         raise RuntimeError(f'Unexpected stock nodes outside isolation: {unexpected[:5]}')
     report = {
-        'status': 'FLASH_PATH_DEVICE_VERIFIED_OVERLAY_OFFLINE_VERIFIED',
+        'status': 'OFFLINE_OVERLAY_VERIFIED_FLASH_PATH_DEVICE_TESTED',
         'identity_mode': 'testboot' if args.testboot_identity else 'stock',
         'method': 'Stock board fixups isolated; observed Gunyah arch_timer symbol resolves to the real timer',
         'fixup_count': len(fixups), 'hardware_nodes_unchanged': len(original) - 1,
