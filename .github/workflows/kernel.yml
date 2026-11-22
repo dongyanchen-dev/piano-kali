@@ -439,9 +439,13 @@ jobs:
           rm -rf ../v4l2loopback
           git clone -q --depth 1 --branch v0.13.2 \
             https://github.com/umlaeute/v4l2loopback ../v4l2loopback
-          make -C ../v4l2loopback KERNEL_DIR="$PWD" LLVM=1 modules \
+          # 用 kbuild 的标准形式（make -C <kernel> M=<绝对路径>），不要依赖
+          # v4l2loopback 自带 Makefile 的变量名；上次就是这里报
+          # "No rule to make target 'modules'"，因为 M= 传进去的是相对路径。
+          MODDIR=$(cd ../v4l2loopback && pwd)
+          make -C "$PWD" M="$MODDIR" CC='ccache clang' LLVM=1 modules \
             2>&1 | tee ../out/v4l2loopback-build.log | tail -5
-          test -n "$(find ../v4l2loopback -name 'v4l2loopback.ko' -print -quit)"
+          test -f "$MODDIR/v4l2loopback.ko"
           install -Dm 0644 ../v4l2loopback/v4l2loopback.ko \
             "../out/modules/lib/modules/$KREL/extra/v4l2loopback.ko"
           install -Dm 0644 ../v4l2loopback/v4l2loopback.ko \
