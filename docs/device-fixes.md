@@ -96,3 +96,34 @@ mv /opt/todesk/bin/ToDesk.fixed /opt/todesk/bin/ToDesk
 `configs/panel-colorizer/Piano-Dock`、`Piano-Top` 是 Panel Colorizer 8.1.0 的预设，
 装到 `~/.config/panel-colorizer/presets/`，再用
 `qdbus6 <dbus名> /preset preset <dir>` 应用。
+
+## USB / OTG：哪一半能用，哪一半不行
+
+Android 里「插上 OTG 转接头 → 充电器抬 5V → USB 控制器切主机」这一整套是厂商
+驱动串起来的；mainline 只有前半段（mca 驱动把状态暴露成 power_supply 属性），
+**没人去拨 USB 角色开关**，所以 OTG 线插上去 xHCI 不注册，U 盘/键盘/网卡全不认。
+
+实测（真机）：
+
+```
+$ cat /sys/class/power_supply/xiaomi-mca-usb/otg_plugin    # 未插 = 0
+$ cat /sys/class/usb_role/a600000.usb-role-switch/role     # 未插 = device
+$ echo host > /sys/class/usb_role/a600000.usb-role-switch/role
+→ dmesg: xhci-hcd … new USB bus registered, bus 1 / bus 2   # 主机模式本身没问题
+```
+
+`device/piano-usbotg` 就是补那一步：轮询 `otg_plugin`，1 → `host`，0 → `device`，
+systemd 常驻（`piano-usbotg.service`）。**注意这一步还没在真机上验过插拔。**
+
+### 能力矩阵（内核配置为准）
+
+| 用法 | 能否 | 依据 |
+|---|---|---|
+| OTG 主机：U 盘 / 键盘 / 网卡 | ✅ 硬件与 xHCI 都行，靠 `piano-usbotg` 自动切 | 手工 `echo host` 已注册 usb1/usb2 |
+| USB 串口 gadget（ACM） | ✅ 可以 | `CONFIG_USB_CONFIGFS=y`、`CONFIG_USB_CONFIGFS_ACM=y` |
+| USB adb | ❌ 不行 | `CONFIG_USB_CONFIGFS_F_FS` **没开**（FunctionFS 缺失），Kali 仓库里也没有 `android-tools-adbd` |
+| USB 大容量存储 gadget（把文件当 U 盘给 PC） | ❌ 不行 | `CONFIG_USB_CONFIGFS_MASS_STORAGE` 没开（`F_MASS_STORAGE` 只是模块，configfs 入口没有） |
+
+要用 USB adb，得重编内核开 `CONFIG_USB_CONFIGFS_F_FS`，再自己弄一个 `adbd`
+（Kali 源里没有，只能从 android-tools 源码编）。在那之前，进 Kali 只能走
+Wi-Fi SSH（`kali/kali`，22 端口）。

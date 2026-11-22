@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""把 MCA 的 OTG 检测接到 USB 角色切换上（Android 里由厂商驱动代劳的那一步）。
+
+mainline 内核里 pmic-glink 的 UCSI 只报 Type-C 的 data_role，没人根据「插了 OTG
+转接头」去拨 DRD。结果就是：OTG 线插上去，sc8541 把 5V 抬起来（dmesg 里能看到
+「OTG action 1」），但 /sys/class/usb_role/*/role 一直是 device，xHCI 不注册，
+U 盘/键盘/网卡全不认。
+
+Android 那边是 xiaomi_mca 驱动在充电器状态变化时顺带切角色；mainline 的 mca 只把
+状态暴露成 power_supply 属性（otg_plugin / otg_boost_status / otg_gate_status），
+所以这里轮询它：
+
+    otg_plugin=1  -> role=host   （供电 + 主机模式）
+    otg_plugin=0  -> role=device （回到普通从设备）
+
+手工验证过 `echo host > role` 之后 xHCI 会注册出 usb1/usb2 两条总线。
+"""
+import glob
+import pathlib
+import sys
+import time
+
+ROLE_GLOB = '/sys/class/usb_role/*/role'
+MCA = pathlib.Path('/sys/class/power_supply/xiaomi-mca-usb')
+POLL = 0.5
+
+
+def role_path():
+    for path in sorted(glob.glob(ROLE_GLOB)):
+        return pathlib.Path(path)
+    return None
+
+
+def read_int(path):
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def main():
+    role = role_path()
+    if role is None:
+        print('piano-usbotg: no usb_role switch found', file=sys.stderr)
+        return 1
+    if not MCA.is_dir():
+        print('piano-usbotg: xiaomi-mca-usb power supply missing', file=sys.stderr)
+        return 1
+    current = None
+    while True:
+        want = 'host' if read_int(MCA / 'otg_plugin') else 'device'
+        if want != current:
+            try:
+                if role.read_text().strip() != want:
+                    role.write_text(want)
+                print(f'piano-usbotg: {want} (otg_plugin={read_int(MCA / "otg_plugin")})', flush=True)
+            except OSError as error:
+                print(f'piano-usbotg: cannot set {want}: {error}', file=sys.stderr, flush=True)
+                current = None
+                time.sleep(POLL)
+                continue
+            current = want
+        time.sleep(POLL)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

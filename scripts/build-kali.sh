@@ -250,6 +250,14 @@ cp -a "$PROJECT/vendor/panel-colorizer" \
 install -Dm 0644 "$PROJECT/device/powerdevilrc" "$ROOTFS/home/kali/.config/powerdevilrc"
 
 # KDE 自带 RDP 服务（krdp 6.7.4-1），:3389，开机随 plasma-workspace 起来
+# OTG：mainline 没有 Android 里那套「充电器检测 -> 拨 USB 角色」的胶水，
+# 用 userspace 桥接（mca 的 otg_plugin -> usb_role_switch）。见 docs/device-fixes.md。
+install -Dm 0755 "$PROJECT/device/piano-usbotg" "$ROOTFS/usr/local/bin/piano-usbotg"
+install -Dm 0644 "$PROJECT/device/piano-usbotg.service" "$ROOTFS/etc/systemd/system/piano-usbotg.service"
+install -d "$ROOTFS/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/piano-usbotg.service \
+    "$ROOTFS/etc/systemd/system/multi-user.target.wants/piano-usbotg.service"
+
 install -Dm 0644 "$PROJECT/device/krdp-piano.service" "$ROOTFS/home/kali/.config/systemd/user/krdp-piano.service"
 ln -sf /home/kali/.config/systemd/user/krdp-piano.service \
     "$ROOTFS/home/kali/.config/systemd/user/plasma-workspace.target.wants/krdp-piano.service"
