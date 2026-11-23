@@ -16,6 +16,7 @@
 # not re-signed by us.
 set -euo pipefail
 
+PROJECT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SRC=${1:?usage: mk-bootimg.sh <kernel-artifact-dir> <out-dir> [cmdline]}
 OUT=${2:?}
 CMDLINE=${3:-"root=PARTLABEL=linux_rootfs rootwait ro console=tty0 fbcon=map:0 console=ttyMSM0,115200n8"}

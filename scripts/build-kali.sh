@@ -221,6 +221,14 @@ install -Dm 0755 "$PROJECT/device/piano-restart-touch" "$ROOTFS/usr/local/bin/pi
 install -Dm 0644 "$PROJECT/device/piano-thp-override.conf" \
     "$ROOTFS/etc/systemd/system/piano-thp.service.d/override.conf"
 # 我们自己的电源策略（上游那套 PowerDevil 补丁只认 sheng 6S Pro，piano 被门控跳过）
+# 相机：镜像里的 piano-camera* deb 是旧版（前后摄切换 0 帧、灯不灭），
+# 用 device/camera/ 里的上游源码重编 camerad 和应用，覆盖 deb 里的旧二进制。
+bash "$PROJECT/scripts/build-piano-camera.sh" "$ROOTFS" || \
+    echo "WARN: piano-camera rebuild failed; image keeps the packaged binaries"
+install -Dm 0755 "$PROJECT/device/camera/piano-camera.py" "$ROOTFS/usr/bin/piano-camera"
+install -Dm 0644 "$PROJECT/device/camera/io.github.yzddmr6.PianoCamera.desktop" \
+    "$ROOTFS/usr/share/applications/io.github.yzddmr6.PianoCamera.desktop"
+
 install -Dm 0755 "$PROJECT/device/power-management/piano-power-policy" "$ROOTFS/usr/local/bin/piano-power-policy"
 install -Dm 0755 "$PROJECT/device/power-management/piano-charge-limit" "$ROOTFS/usr/local/bin/piano-charge-limit"
 install -Dm 0440 "$PROJECT/device/power-management/50-piano-charge-limit.sudoers" \
