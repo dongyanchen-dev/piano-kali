@@ -70,3 +70,37 @@ prepare-boot-dtb.py … --testboot-identity
 | 隔离 overlay 的运行时行为（Gunyah 定时器 fixup） | ⚠️ 只做过离线模拟合并 |
 | 最近两次内核构建（`c3ba3fb7…`，含 v4l2loopback 改动） | ❌ 从未上机；模块清单两边都是 1599 个、逐条一致，说明那两次改动的模块根本没进产物，还要查 |
 | 显示/触摸/Wi-Fi/蓝牙/音频/充电/休眠 | 在运行中这套（44318033）上验过；换内核要重验 |
+
+## 2026-11-23：`vendor_boot_b` 被顺手刷坏，连能启动的内核也起不来
+
+现场：刷 run #85 的内核（`7.4.0-rc3-piano9`）后一直跳 fastboot；把 `boot_b` 换回
+已知能启动的 `piano8` 镜像**仍然**起不来。
+
+排查结论：**问题不在 boot.img**。从平板拉下 `boot_b` 逐字段比对，header v4、
+kernel magic、cmdline、AVB 算法/rollback index/大小、以及内核 sha256 全部正确
+（等于产物里的 `Image`）。真正被换掉的是 `vendor_boot_b`：
+
+| 分区 | 正确值（11-18 起一直能启动） | 出事时的值 |
+|---|---|---|
+| `boot_b` | `e015fceee810596f…` | 先变 piano9，后被换回，仍失败 |
+| `vendor_boot_b` | `b10ac27121a2a81f…` | `0b15ce419a000197…` ❌ |
+| `init_boot_b` | `56066dfeb75d5176…` | 未变 |
+
+两者内容差异：
+
+```
+                     能用的 vendor-final        产物里的 vendor_boot.img
+DTB sha256           1539cbeac43b0dcd           84c8445a7a477cbf
+vendor ramdisk       969,147 字节               44 字节
+cmdline              空                         androidboot.hardware=qcom …
+```
+
+ABL 这一步要读 DTB 和 vendor ramdisk，换掉了就整个启动链断掉——**和 boot_b 里放哪个
+内核无关**。把 `vendor_boot_b` 写回 `b10ac271…` 之后恢复。
+
+### 规则
+
+1. **换内核只刷 `boot`**：`scripts/flash-piano.sh --boot-only`（脚本已加这个开关）。
+2. `vendor_boot` 只在换 DTB 时动，动之前先把当前分区 `dd` 出来存好，并核对 sha256。
+3. 判断"是不是内核坏了"之前，先核对这三个 sha256——`boot_b` 对但 `vendor_boot_b`
+   不对，症状和内核坏一模一样。
