@@ -51,21 +51,29 @@ mkbootimg \
     --cmdline "$CMDLINE" \
     --output "$OUT/boot.img"
 
-echo "== vendor_boot.img (dtb $(basename "$DTB"))"
-# Empty vendor ramdisk: our modules live in the rootfs, the DT is what the
-# bootloader needs from this partition.
-EMPTY=$(mktemp -d)
-(cd "$EMPTY" && printf '' | cpio -o -H newc 2>/dev/null | gzip -9) > "$OUT/vendor_ramdisk_empty.gz"
-mkbootimg \
-    --header_version 4 \
-    --vendor_boot "$OUT/vendor_boot.img" \
-    --dtb "$DTB" \
-    --vendor_ramdisk "$OUT/vendor_ramdisk_empty.gz" \
-    --vendor_cmdline "androidboot.hardware=qcom androidboot.memcg=1" \
-    --pagesize 4096
-
-rm -f "$OUT/vendor_ramdisk_empty.gz"
-rmdir "$EMPTY" 2>/dev/null || true
+echo "== vendor_boot.img"
+# 优先用仓库里那份**已知可启动**的载荷（kernel/vendor_boot/piano-vendor-boot-1.0.payload）：
+# 它含参考项目 DTB + 极简 initramfs，是 2026-11-18 起实机验证过的那份。
+# 拿产物里的新 DTB 现场拼一份是没验证过的——2026-11-23 就是这么把 vendor_boot_b
+# 刷坏、连能启动的内核也起不来的。
+KNOWN_GOOD="$PROJECT/kernel/vendor_boot/piano-vendor-boot-1.0.payload"
+if [[ -f $KNOWN_GOOD ]]; then
+    bash "$PROJECT/scripts/build-vendor-boot.sh" "$OUT/vendor_boot.img" >/dev/null
+    echo "   using the known-good payload from kernel/vendor_boot/"
+else
+    echo "   WARN: kernel/vendor_boot/piano-vendor-boot-1.0.payload missing; building from the artifact DTB (unverified on hardware)"
+    EMPTY=$(mktemp -d)
+    (cd "$EMPTY" && printf '' | cpio -o -H newc 2>/dev/null | gzip -9) > "$OUT/vendor_ramdisk_empty.gz"
+    mkbootimg \
+        --header_version 4 \
+        --vendor_boot "$OUT/vendor_boot.img" \
+        --dtb "$DTB" \
+        --vendor_ramdisk "$OUT/vendor_ramdisk_empty.gz" \
+        --vendor_cmdline "androidboot.hardware=qcom androidboot.memcg=1" \
+        --pagesize 4096
+    rm -f "$OUT/vendor_ramdisk_empty.gz"
+    rmdir "$EMPTY" 2>/dev/null || true
+fi
 
 # init_boot on Android 13+ carries the *generic* ramdisk and is concatenated
 # with boot.img's ramdisk by the bootloader. We ship our initramfs in boot.img,
