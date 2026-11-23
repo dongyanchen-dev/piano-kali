@@ -27,7 +27,7 @@ jobs:
             echo "already patched; nothing to commit"
           else
             git commit -m "kernel: build v4l2loopback 0.15.4 and publish failure tail"
-            git push
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
           fi
       - name: Dispatch the kernel build
         env:
