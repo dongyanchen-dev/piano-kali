@@ -20,15 +20,23 @@ jobs:
         run: python3 tools/patch-kernel-camera-fix.py
       - name: Commit the patched workflow
         run: |
+          set +e
           git config user.name  "piano-ci"
           git config user.email "piano-ci@users.noreply.github.com"
-          git add .github/workflows/kernel.yml THIRD_PARTY.md
-          if git diff --cached --quiet; then
-            echo "already patched; nothing to commit"
-          else
-            git commit -m "kernel: build v4l2loopback 0.15.4 and publish failure tail"
-            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
-          fi
+          {
+            git add .github/workflows/kernel.yml THIRD_PARTY.md
+            git status --short
+            if git diff --cached --quiet; then
+              echo "already patched; nothing to commit"
+            else
+              git commit -m "kernel: build v4l2loopback 0.15.4 and publish failure tail"
+              git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+            fi
+          } > /tmp/commit.log 2>&1
+          status=$?
+          cat /tmp/commit.log
+          { echo '### commit step'; echo '```'; cat /tmp/commit.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
       - name: Dispatch the kernel build
         env:
           GH_TOKEN: ${{ github.token }}
