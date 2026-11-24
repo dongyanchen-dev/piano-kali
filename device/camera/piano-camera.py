@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import signal
 import socket
+import subprocess
 import threading
+import time
 
 import gi
 gi.require_version('Gtk', '4.0')
@@ -69,6 +71,12 @@ class Camera(Gtk.Application):
             self.pipeline.get_bus().remove_signal_watch()
             self.pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
+        # V4L2 关流不会自动清 torch；切换/退出时主动熄灯，避免"切换后灯还亮"。
+        try:
+            subprocess.run(['/usr/lib/piano/piano-camera-light-off'],
+                           check=False, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     def start_preview(self):
         self.stop_preview()
@@ -90,7 +98,16 @@ class Camera(Gtk.Application):
             bus = self.pipeline.get_bus()
             bus.add_signal_watch()
             bus.connect('message::error', self.preview_error)
-            if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            # 前后摄切换时 camerad 要重新配置传感器（实测 1–3 秒），首次 PLAYING
+            # 经常直接失败；重试几次，别让界面停在黑屏。
+            state = self.pipeline.set_state(Gst.State.PLAYING)
+            for _ in range(3):
+                if state != Gst.StateChangeReturn.FAILURE:
+                    break
+                self.pipeline.set_state(Gst.State.NULL)
+                time.sleep(0.8)
+                state = self.pipeline.set_state(Gst.State.PLAYING)
+            if state == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError('无法启动预览')
         except Exception as exc:
             self.stop_preview()

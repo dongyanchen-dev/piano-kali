@@ -223,6 +223,29 @@ install -Dm 0644 "$PROJECT/device/piano-thp-override.conf" \
 # 我们自己的电源策略（上游那套 PowerDevil 补丁只认 sheng 6S Pro，piano 被门控跳过）
 # 相机：镜像里的 piano-camera* deb 是旧版（前后摄切换 0 帧、灯不灭），
 # 用 device/camera/ 里的上游源码重编 camerad 和应用，覆盖 deb 里的旧二进制。
+# 平板真机上调出来、由 CI 一并打进镜像的增量（见 vendor/addons/）
+step "install the on-device addons (desktop debs, Mesa 26.3.1)"
+if [[ -f "$PROJECT/vendor/addons/piano-addons-debs.tar.xz" ]]; then
+    rm -rf "$BUILD_DIR/addons" && mkdir -p "$BUILD_DIR/addons"
+    tar xf "$PROJECT/vendor/addons/piano-addons-debs.tar.xz" -C "$BUILD_DIR/addons"
+    rm -rf "$ROOTFS/tmp/addons-debs" && mkdir -p "$ROOTFS/tmp/addons-debs"
+    cp "$BUILD_DIR/addons"/*.deb "$ROOTFS/tmp/addons-debs/"
+    if ! chroot "$ROOTFS" dpkg -i /tmp/addons-debs/*.deb > "$OUT_DIR/addons-debs.log" 2>&1; then
+        echo "WARN: addon debs failed (see addons-debs.log)"
+    fi
+    rm -rf "$ROOTFS/tmp/addons-debs"
+fi
+if [[ -f "$PROJECT/vendor/addons/piano-mesa-26.3.1.tar.xz" ]]; then
+    install -d "$ROOTFS/opt/piano"
+    tar xf "$PROJECT/vendor/addons/piano-mesa-26.3.1.tar.xz" -C "$ROOTFS/opt/piano"
+    printf '/opt/piano/mesa-26.3.1/lib/aarch64-linux-gnu\n' > "$ROOTFS/etc/ld.so.conf.d/99-piano-mesa-2631.conf"
+    install -Dm 0644 /dev/stdin "$ROOTFS/etc/environment.d/90-piano-mesa.conf" <<'MESAENV'
+LIBGL_DRIVERS_PATH=/opt/piano/mesa-26.3.1/lib/aarch64-linux-gnu/dri
+VK_ICD_FILENAMES=/opt/piano/mesa-26.3.1/share/vulkan/icd.d/freedreno_icd.aarch64.json
+MESAENV
+    chroot "$ROOTFS" ldconfig || true
+fi
+
 bash "$PROJECT/scripts/build-piano-camera.sh" "$ROOTFS" || \
     echo "WARN: piano-camera rebuild failed; image keeps the packaged binaries"
 install -Dm 0755 "$PROJECT/device/camera/piano-camera.py" "$ROOTFS/usr/bin/piano-camera"

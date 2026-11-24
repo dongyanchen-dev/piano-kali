@@ -36,9 +36,10 @@ def main():
         if not path.is_file():
             problems.append(name + ': missing file')
             continue
-        if path.stat().st_size > 5 * 1024 * 1024:
+        limit = 40 * 1024 * 1024 if name.startswith('vendor/addons/') else 5 * 1024 * 1024
+        if path.stat().st_size > limit:
             problems.append(name + ': unexpected large file')
-        if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.otf', '.ttf', '.woff2', '.dtb', '.bin', '.payload') or name == 'parted':
+        if path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.otf', '.ttf', '.woff2', '.dtb', '.bin', '.payload', '.xz') or name == 'parted':
             continue  # Existing upstream historical files, documented in THIRD_PARTY.md.
         try:
             data = path.read_text(encoding='utf-8')

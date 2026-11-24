@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   kali-kde:
@@ -17,10 +18,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y debootstrap qemu-user-static binfmt-support android-sdk-libsparse-utils e2fsprogs curl ca-certificates gnupg python3
           sudo update-binfmts --enable qemu-aarch64
+      - name: Fetch the piano kernel artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN=$(gh run list -R "$GITHUB_REPOSITORY" -w kernel.yml -L 30 \
+                  --json databaseId,conclusion \
+                  --jq '[.[] | select(.conclusion=="success")][0].databaseId')
+          [ -n "$RUN" ] || { echo '::error::no successful kernel run found'; exit 1; }
+          echo "kernel run: $RUN"
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n kernel-v7.4-rc3-piano -D "$PWD/kernel-artifact"
+          cat kernel-artifact/kernel-release
       - name: Build native Kali ARM64 with KDE Plasma
         env:
           KALI_PASSWORD: ${{ secrets.KALI_PASSWORD }}
-        run: sudo --preserve-env=KALI_PASSWORD bash scripts/build-kali.sh
+          PIANO_KERNEL_DIR: ${{ github.workspace }}/kernel-artifact
+        run: sudo --preserve-env=KALI_PASSWORD,PIANO_KERNEL_DIR bash scripts/build-kali.sh
       - name: Upload images and validation results
         uses: actions/upload-artifact@v4
         with:
