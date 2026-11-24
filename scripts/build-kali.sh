@@ -478,6 +478,23 @@ e2fsck -f -n "$ROOT_IMG"
 img2simg "$ROOT_IMG" "$OUT_DIR/root.sparse.img"
 
 step "build the boot image set"
+# 优先用 vendor/addons 里现成的 piano9 启动集（已在真机上验证过）。
+BOOTSET="$PROJECT/vendor/addons/piano9-boot-set.tar.xz"
+MODULES_TXZ="$PROJECT/vendor/addons/piano9-modules.tar.xz"
+if [[ -f "$BOOTSET" ]]; then
+    step "install the piano9 boot set and modules"
+    rm -rf "$BUILD_DIR/bootset" && mkdir -p "$BUILD_DIR/bootset"
+    tar xf "$BOOTSET" -C "$BUILD_DIR/bootset"
+    cp "$BUILD_DIR/bootset/boot.img" "$BUILD_DIR/bootset/vendor_boot.img" "$OUT_DIR/" 2>/dev/null || true
+    cp "$BUILD_DIR/bootset/boot.img" "$OUT_DIR/boot.img"
+    cp "$BUILD_DIR/bootset/vendor_boot.img" "$OUT_DIR/vendor_boot.img"
+    if [[ -f "$MODULES_TXZ" ]]; then
+        tar xf "$MODULES_TXZ" -C "$ROOTFS/lib/modules"
+        chroot "$ROOTFS" depmod -a 7.4.0-rc3-piano9 || true
+    fi
+    PIANO_KERNEL_DIR=""
+fi
+
 if [[ -n "${PIANO_KERNEL_DIR:-}" ]]; then
     # Our own kernel (docs/KERNEL-GAP.md §7): Image + sm8750-piano.dtb + modules
     # come from .github/workflows/kernel.yml. Modules live in the rootfs, so the
