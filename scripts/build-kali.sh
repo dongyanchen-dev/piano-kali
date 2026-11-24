@@ -230,8 +230,13 @@ if [[ -f "$PROJECT/vendor/addons/piano-addons-debs.tar.xz" ]]; then
     tar xf "$PROJECT/vendor/addons/piano-addons-debs.tar.xz" -C "$BUILD_DIR/addons"
     rm -rf "$ROOTFS/tmp/addons-debs" && mkdir -p "$ROOTFS/tmp/addons-debs"
     cp "$BUILD_DIR/addons"/*.deb "$ROOTFS/tmp/addons-debs/"
-    if ! chroot "$ROOTFS" dpkg -i /tmp/addons-debs/*.deb > "$OUT_DIR/addons-debs.log" 2>&1; then
-        echo "WARN: addon debs failed (see addons-debs.log)"
+    if ! chroot "$ROOTFS" sh -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages /tmp/addons-debs/*.deb' \
+            > "$OUT_DIR/addons-debs.log" 2>&1; then
+        echo "WARN: addon debs failed; last 30 lines:"
+        tail -30 "$OUT_DIR/addons-debs.log" || true
+        echo "retrying with dpkg --force-depends"
+        chroot "$ROOTFS" dpkg -i --force-depends /tmp/addons-debs/*.deb >> "$OUT_DIR/addons-debs.log" 2>&1 || \
+            echo "WARN: dpkg --force-depends also failed"
     fi
     rm -rf "$ROOTFS/tmp/addons-debs"
 fi
@@ -262,6 +267,7 @@ install -Dm 0755 "$PROJECT/device/power-management/piano-charge-limit.desktop" \
     "$ROOTFS/home/kali/Desktop/piano-charge-limit.desktop"
 install -Dm 0644 "$PROJECT/device/power-management/piano-power-policy.service" \
     "$ROOTFS/home/kali/.config/systemd/user/piano-power-policy.service"
+install -d "$ROOTFS/home/kali/.config/systemd/user/plasma-workspace.target.wants"
 ln -sf /home/kali/.config/systemd/user/piano-power-policy.service \
     "$ROOTFS/home/kali/.config/systemd/user/plasma-workspace.target.wants/piano-power-policy.service"
 install -Dm 0644 "$PROJECT/device/piano-lid.service" "$ROOTFS/home/kali/.config/systemd/user/piano-lid.service"
