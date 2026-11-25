@@ -71,3 +71,4 @@ Xiaomi Pad 8 Pro / piano / SM8750 / Adreno 830：固定源码与 v7.4-rc3 的两
 ```
 
 新增 issue/PR 时附去敏摘要。不要提交整个 journal、输入记录、Wi-Fi密钥、定位数据或工作项目。
+
