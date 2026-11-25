@@ -37,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   KVER: ${{ github.event.inputs.kver || 'v7.4-rc3' }}
@@ -619,9 +619,47 @@ jobs:
           print(json.dumps(record, indent=2))
           PY
 
+      # Artifact storage is a metered resource and this repo has already hit its
+      # quota - the previous run compiled Image and 1386 modules, then lost all
+      # of it to:
+      #   Failed to CreateArtifact: Artifact storage quota has been hit
+      # Releases are not metered the same way, so the kernel ships as a release
+      # asset instead. The tarball layout is exactly what scripts/fetch-inputs.sh
+      # untars into inputs/kernel (kernel-release, Image, config, dtb-prepared/,
+      # modules/) and what scripts/mk-bootimg.sh reads back.
+      - name: Publish the kernel as a release asset
+        if: always() && hashFiles('out/Image') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd out
+          KREL=$(tr -d '[:space:]' < kernel-release)
+          TARBALL="piano-kernel-$KREL.tar.gz"
+          tar -czf "$TARBALL" Image kernel-release config dtb-prepared modules \
+            kernel-build-manifest.json
+          sha256sum "$TARBALL" > "$TARBALL.sha256"
+          cat "$TARBALL.sha256"
+          TAG="kernel-$KREL-b${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "piano kernel $KREL (build $GITHUB_RUN_NUMBER)" \
+            --notes "Kernel $KREL built from ${GITHUB_SHA}.
+          Config: QRTR, QCOM_Q6V5_PAS and QCOM_PMIC_GLINK built in (ADSP bring-up
+          on piano), plus the pinned GPU reclaim/fence fixes.
+          Hardware validation: NOT_PERFORMED." \
+            "$TARBALL" "$TARBALL.sha256" || {
+              echo "::warning::release publish failed; falling back to the artifact upload"
+            }
+
+      # Kept as a best-effort path only: quota exhaustion must not turn a
+      # successful compile into a red run.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        if: always() && hashFiles('out/Image') != ''
         with:
           name: kernel-${{ env.KVER }}-piano
           path: out/
-          if-no-files-found: error
-          retention-days: 14
+          if-no-files-found: warn
+          retention-days: 3
