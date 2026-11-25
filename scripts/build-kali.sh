@@ -228,17 +228,14 @@ step "install the on-device addons (desktop debs, Mesa 26.3.1)"
 if [[ -f "$PROJECT/vendor/addons/piano-addons-debs.tar.xz" ]]; then
     rm -rf "$BUILD_DIR/addons" && mkdir -p "$BUILD_DIR/addons"
     tar xf "$PROJECT/vendor/addons/piano-addons-debs.tar.xz" -C "$BUILD_DIR/addons"
-    rm -rf "$ROOTFS/tmp/addons-debs" && mkdir -p "$ROOTFS/tmp/addons-debs"
-    cp "$BUILD_DIR/addons"/*.deb "$ROOTFS/tmp/addons-debs/"
-    if ! chroot "$ROOTFS" sh -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages /tmp/addons-debs/*.deb' \
-            > "$OUT_DIR/addons-debs.log" 2>&1; then
-        echo "WARN: addon debs failed; last 30 lines:"
-        tail -30 "$OUT_DIR/addons-debs.log" || true
-        echo "retrying with dpkg --force-depends"
-        chroot "$ROOTFS" dpkg -i --force-depends /tmp/addons-debs/*.deb >> "$OUT_DIR/addons-debs.log" 2>&1 || \
-            echo "WARN: dpkg --force-depends also failed"
-    fi
-    rm -rf "$ROOTFS/tmp/addons-debs"
+    # 直接用 dpkg-deb -x 覆盖展开，不走 apt/dpkg 的依赖求解：
+    # 这些包是 Debian 源码在我们平板上重编的，依赖的都是镜像里已有的 KDE 包；
+    # 之前用 apt-get install 在 2h19m 处把构建拖死了，而且日志都没留下。
+    for deb in "$BUILD_DIR"/addons/*.deb; do
+        dpkg-deb -x "$deb" "$ROOTFS"
+    done
+    chroot "$ROOTFS" ldconfig || true
+    chroot "$ROOTFS" sh -c 'command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 --noincremental' || true
 fi
 if [[ -f "$PROJECT/vendor/addons/piano-mesa-26.3.1.tar.xz" ]]; then
     install -d "$ROOTFS/opt/piano"
