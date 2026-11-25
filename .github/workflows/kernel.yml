@@ -11,7 +11,7 @@ name: kernel
 # what scripts/build-kali.sh consumes through PIANO_KERNEL_DIR.
 on:
   push:
-    branches: [fix/gpu-reclaim-stalls]
+    branches: [fix/gpu-reclaim-stalls, fix/kernel-camera-build]
     paths:
       - kernel/patches/**
       - tools/apply-gpu-reclaim-fixes.py
@@ -421,12 +421,14 @@ jobs:
         env:
           CCACHE_DIR: ~/.ccache
         run: |
+          set -o pipefail
           cd linux
+          mkdir -p ../out
           M="make CC='ccache clang' LLVM=1 -j$(nproc)"
           if [ "${{ github.event.inputs.fast_only }}" = "true" ]; then
-            sh -c "$M Image dtbs"
+            sh -c "$M Image dtbs" 2>&1 | tee ../out/kernel-build.log
           else
-            sh -c "$M Image dtbs modules"
+            sh -c "$M Image dtbs modules" 2>&1 | tee ../out/kernel-build.log
           fi
           mkdir -p ../out/modules
           cp arch/arm64/boot/Image ../out/
@@ -436,15 +438,19 @@ jobs:
           # 结果镜像里一直没有 v4l2loopback.ko。现在失败即让构建失败。
           KREL=$(cat ../out/kernel-release)
           make -s LLVM=1 modules_prepare
+          # v0.13.2 早于 7.4 内核；固定到 v0.15.4 对应的提交，避免 V4L2 API 漂移。
+          # 标签是附注标签，git ls-remote 的 tag 对象不是它指向的提交。
+          V4L2LOOPBACK_COMMIT=0f9ee86760b7f2bea174b7e3e7a1d38845da0ab4
           rm -rf ../v4l2loopback
-          git clone -q --depth 1 --branch v0.13.2 \
+          git clone -q --depth 1 --branch v0.15.4 \
             https://github.com/umlaeute/v4l2loopback ../v4l2loopback
+          test "$(git -C ../v4l2loopback rev-parse HEAD)" = "$V4L2LOOPBACK_COMMIT"
           # 用 kbuild 的标准形式（make -C <kernel> M=<绝对路径>），不要依赖
           # v4l2loopback 自带 Makefile 的变量名；上次就是这里报
           # "No rule to make target 'modules'"，因为 M= 传进去的是相对路径。
           MODDIR=$(cd ../v4l2loopback && pwd)
           make -C "$PWD" M="$MODDIR" CC='ccache clang' LLVM=1 modules \
-            2>&1 | tee ../out/v4l2loopback-build.log | tail -5
+            2>&1 | tee ../out/v4l2loopback-build.log
           test -f "$MODDIR/v4l2loopback.ko"
           install -Dm 0644 ../v4l2loopback/v4l2loopback.ko \
             "../out/modules/lib/modules/$KREL/extra/v4l2loopback.ko"
@@ -519,6 +525,20 @@ jobs:
             find ../out/modules -type l -delete
           fi
           ccache -s | head -5
+
+      - name: Publish build failure tail
+        if: failure()
+        run: |
+          {
+            echo '### Kernel build failed'
+            for f in out/kernel-build.log out/v4l2loopback-build.log; do
+              [ -f "$f" ] || continue
+              echo "#### $f"
+              echo '```'
+              tail -n 120 "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record kernel inputs and artifact hashes
         run: |
