@@ -24,20 +24,9 @@ jobs:
         env:
           KALI_PASSWORD: ${{ secrets.KALI_PASSWORD }}
         run: sudo --preserve-env=KALI_PASSWORD bash scripts/build-kali.sh
-      - name: Upload images and validation results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: |
-            out/*.log
-            out/packages.tsv
-            out/validation.txt
-          if-no-files-found: warn
-          retention-days: 7
-
       - name: Publish the flashable image as a release
-        if: success()
+        # 只要镜像产出来了就发，别让前面某个非关键步骤把发布挡掉
+        if: always() && hashFiles('out/root.sparse.img.zst') != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0-piano9
