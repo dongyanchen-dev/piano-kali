@@ -554,6 +554,9 @@ else
     echo "WARN: zstd 不在，root.sparse.img 不压缩"
 fi
 ( cd "$OUT_DIR" && sha256sum *.img *.zst flash-piano.sh > SHA256SUMS 2>/dev/null || true )
+# 本脚本全程跑在 sudo 下，产物都是 root 所有；release 步骤以 runner 用户读文件，
+# 600 权限的 boot.img/vendor_boot.img 会 EACCES。统一放开读位。
+chmod a+r "$OUT_DIR"/* 2>/dev/null || true
 ls -lh "$OUT_DIR"
 
 step "write manifest"
