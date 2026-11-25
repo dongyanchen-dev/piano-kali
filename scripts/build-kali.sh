@@ -459,7 +459,9 @@ fi
 
 step "patched Mesa (optional)"
 if [[ "${WITH_PIANO_MESA:-1}" == 1 ]]; then
-    if ! WORK="$PROJECT/.work/mesa" bash "$PROJECT/scripts/build-mesa.sh" "$ROOTFS" > "$OUT_DIR/mesa.log" 2>&1; then
+    if [[ -f "$PROJECT/vendor/addons/piano-mesa-26.3.1.tar.xz" ]]; then
+        echo "skipping the legacy Mesa 26.2.6 build; vendor/addons ships Mesa 26.3.1"
+    elif ! WORK="$PROJECT/.work/mesa" bash "$PROJECT/scripts/build-mesa.sh" "$ROOTFS" > "$OUT_DIR/mesa.log" 2>&1; then
         echo "WARN: Mesa stage failed; image keeps Kali Mesa (see mesa.log)"
     else
         echo "patched Mesa installed"
@@ -492,6 +494,7 @@ if [[ -f "$BOOTSET" ]]; then
     cp "$BUILD_DIR/bootset/boot.img" "$OUT_DIR/boot.img"
     cp "$BUILD_DIR/bootset/vendor_boot.img" "$OUT_DIR/vendor_boot.img"
     if [[ -f "$MODULES_TXZ" ]]; then
+        install -d "$ROOTFS/lib/modules"
         tar xf "$MODULES_TXZ" -C "$ROOTFS/lib/modules"
         chroot "$ROOTFS" depmod -a 7.4.0-rc3-piano9 || true
     fi
@@ -540,6 +543,18 @@ PY2
     MAINT_SRC=$(find "$BUILD_DIR/bootset" -name boot-ram-maintenance.img -type f | head -n 1)
     [[ -n "$MAINT_SRC" ]] && cp "$MAINT_SRC" "$OUT_DIR/boot-ram-maintenance.img"
 fi
+
+step "package the release files"
+cp "$PROJECT/scripts/flash-piano.sh" "$OUT_DIR/flash-piano.sh"
+[[ -f "$PROJECT/docs/INSTALL.md" ]] && cp "$PROJECT/docs/INSTALL.md" "$OUT_DIR/INSTALL.md" || true
+if command -v zstd >/dev/null 2>&1; then
+    zstd -T0 -3 -f "$OUT_DIR/root.sparse.img" -o "$OUT_DIR/root.sparse.img.zst"
+    rm -f "$OUT_DIR/root.sparse.img"
+else
+    echo "WARN: zstd 不在，root.sparse.img 不压缩"
+fi
+( cd "$OUT_DIR" && sha256sum *.img *.zst flash-piano.sh > SHA256SUMS 2>/dev/null || true )
+ls -lh "$OUT_DIR"
 
 step "write manifest"
 python3 - "$CONFIG" "$OUT_DIR" <<'PY'

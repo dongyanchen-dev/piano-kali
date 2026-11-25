@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 jobs:
@@ -16,7 +16,7 @@ jobs:
       - name: Install build tools and ARM64 emulation
         run: |
           sudo apt-get update
-          sudo apt-get install -y debootstrap qemu-user-static binfmt-support android-sdk-libsparse-utils e2fsprogs curl ca-certificates gnupg python3
+          sudo apt-get install -y debootstrap qemu-user-static binfmt-support android-sdk-libsparse-utils e2fsprogs zstd curl ca-certificates gnupg python3
           sudo update-binfmts --enable qemu-aarch64
       - name: Free disk space
         run: bash scripts/ci-free-space.sh
@@ -28,7 +28,39 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kali-arm64-kde-xiaomi-sheng
-          path: out/
+          name: build-logs
+          path: |
+            out/*.log
+            out/packages.tsv
+            out/validation.txt
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Publish the flashable image as a release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0-piano9
+          name: Kali for Xiaomi Pad 8 Pro (piano) — piano9 镜像
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: false
+          body: |
+            下载解压后，用 `flash-piano.sh` 一条命令刷机：
+
+            ```bash
+            zstd -d root.sparse.img.zst -o root.sparse.img
+            bash flash-piano.sh --serial <序列号> --dir . --yes
+            ```
+
+            - 换内核只刷 `boot`（`--boot-only`），**不要动 `vendor_boot`**，它是 DTB + vendor ramdisk
+            - 内核 `7.4.0-rc3-piano9`，含两个 MSM 回收/fence 补丁
+            - Mesa 26.3.1、sheng 桌面组件、相机（camerad + 补光相机）已内置
+          files: |
+            out/root.sparse.img.zst
+            out/boot.img
+            out/vendor_boot.img
+            out/init_boot.img
+            out/flash-piano.sh
+            out/INSTALL.md
+            out/SHA256SUMS
