@@ -18,6 +18,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y debootstrap qemu-user-static binfmt-support android-sdk-libsparse-utils e2fsprogs curl ca-certificates gnupg python3
           sudo update-binfmts --enable qemu-aarch64
+      - name: Free disk space
+        run: bash scripts/ci-free-space.sh
       - name: Build native Kali ARM64 with KDE Plasma
         env:
           KALI_PASSWORD: ${{ secrets.KALI_PASSWORD }}
