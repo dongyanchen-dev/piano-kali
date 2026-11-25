@@ -550,10 +550,16 @@ cp "$PROJECT/scripts/flash-piano.sh" "$OUT_DIR/flash-piano.sh"
 if command -v zstd >/dev/null 2>&1; then
     zstd -T0 -3 -f "$OUT_DIR/root.sparse.img" -o "$OUT_DIR/root.sparse.img.zst"
     rm -f "$OUT_DIR/root.sparse.img"
+    # GitHub Release 单文件上限 2 GiB，镜像压完 4.7 GiB -> 自动分卷 1900 MiB
+    if [ "$(stat -c%s "$OUT_DIR/root.sparse.img.zst")" -gt $((1900*1024*1024)) ]; then
+        split -b 1900M -d -a 2 "$OUT_DIR/root.sparse.img.zst" "$OUT_DIR/root.sparse.img.zst.part-"
+        rm -f "$OUT_DIR/root.sparse.img.zst"
+        echo "split into: $(ls "$OUT_DIR"/root.sparse.img.zst.part-* | wc -l) parts"
+    fi
 else
     echo "WARN: zstd 不在，root.sparse.img 不压缩"
 fi
-( cd "$OUT_DIR" && sha256sum *.img *.zst flash-piano.sh > SHA256SUMS 2>/dev/null || true )
+( cd "$OUT_DIR" && sha256sum *.img *.zst* flash-piano.sh > SHA256SUMS 2>/dev/null || true )
 # 本脚本全程跑在 sudo 下，产物都是 root 所有；release 步骤以 runner 用户读文件，
 # 600 权限的 boot.img/vendor_boot.img 会 EACCES。统一放开读位。
 chmod a+r "$OUT_DIR"/* 2>/dev/null || true

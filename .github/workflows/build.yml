@@ -38,6 +38,8 @@ jobs:
             下载解压后，用 `flash-piano.sh` 一条命令刷机：
 
             ```bash
+            # 镜像超过 GitHub 单文件 2 GB 限制，已分卷；先合并再解压
+            cat root.sparse.img.zst.part-* > root.sparse.img.zst   # 若存在 part 文件
             zstd -d root.sparse.img.zst -o root.sparse.img
             bash flash-piano.sh --serial <序列号> --dir . --yes
             ```
@@ -46,7 +48,7 @@ jobs:
             - 内核 `7.4.0-rc3-piano9`，含两个 MSM 回收/fence 补丁
             - Mesa 26.3.1、sheng 桌面组件、相机（camerad + 补光相机）已内置
           files: |
-            out/root.sparse.img.zst
+            out/root.sparse.img.zst*
             out/boot.img
             out/vendor_boot.img
             out/init_boot.img
