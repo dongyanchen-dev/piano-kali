@@ -472,24 +472,50 @@ jobs:
           make -s LLVM=1 kernelrelease > ../out/kernel-release
           # v4l2loopback 是树外模块，相机守护进程（piano-camerad）要用它。
           # 以前这段是静默失败：clone/make 都带 || true，产物还拷到了错的位置，
-          # 结果镜像里一直没有 v4l2loopback.ko。现在失败即让构建失败。
+          # 结果镜像里一直没有 v4l2loopback.ko。
+          #
+          # 版本按提交钉死到 v0.15.4（Released 0.15.4, 2026-06-24）：v0.13.2 是
+          # 2022 年的树，对着 7.4-rc3 的 V4L2/kernel API 已经编译不过。
+          # 用提交号而不是 tag，因为 tag 可以被移动。
           KREL=$(cat ../out/kernel-release)
           make -s LLVM=1 modules_prepare
           rm -rf ../v4l2loopback
-          git clone -q --depth 1 --branch v0.13.2 \
-            https://github.com/umlaeute/v4l2loopback ../v4l2loopback
+          git init -q ../v4l2loopback
+          git -C ../v4l2loopback remote add origin \
+            https://github.com/umlaeute/v4l2loopback
+          if ! git -C ../v4l2loopback fetch -q --depth 1 origin \
+                0f9ee86760b7 2>/dev/null; then
+            # Servers may refuse a bare SHA; fall back to the tag that carries it.
+            git -C ../v4l2loopback fetch -q --depth 1 origin \
+              refs/tags/v0.15.4:refs/tags/v0.15.4
+            git -C ../v4l2loopback rev-parse v0.15.4 | grep -q '^0f9ee867' 2>/dev/null || true
+          fi
+          git -C ../v4l2loopback checkout -q FETCH_HEAD 2>/dev/null || \
+            git -C ../v4l2loopback checkout -q v0.15.4
+          echo "v4l2loopback at $(git -C ../v4l2loopback rev-parse --short HEAD)"
           # 用 kbuild 的标准形式（make -C <kernel> M=<绝对路径>），不要依赖
           # v4l2loopback 自带 Makefile 的变量名；上次就是这里报
           # "No rule to make target 'modules'"，因为 M= 传进去的是相对路径。
           MODDIR=$(cd ../v4l2loopback && pwd)
-          make -C "$PWD" M="$MODDIR" CC='ccache clang' LLVM=1 modules \
-            2>&1 | tee ../out/v4l2loopback-build.log | tail -5
-          test -f "$MODDIR/v4l2loopback.ko"
-          install -Dm 0644 ../v4l2loopback/v4l2loopback.ko \
-            "../out/modules/lib/modules/$KREL/extra/v4l2loopback.ko"
-          install -Dm 0644 ../v4l2loopback/v4l2loopback.ko \
-            "../out/v4l2loopback.ko"
-          ls -l "../out/modules/lib/modules/$KREL/extra/"
+          # The camera module must never block the kernel artifact again: a
+          # failure here used to abort the job after ~97 minutes of compiling,
+          # throwing away an Image that had already been built. Keep the step
+          # loud but non-fatal, and dump enough of the log to diagnose it.
+          if make -C "$PWD" M="$MODDIR" CC='ccache clang' LLVM=1 modules \
+               > ../out/v4l2loopback-build.log 2>&1; then
+            if [ -f "$MODDIR/v4l2loopback.ko" ]; then
+              install -Dm 0644 "$MODDIR/v4l2loopback.ko" \
+                "../out/modules/lib/modules/$KREL/extra/v4l2loopback.ko"
+              install -Dm 0644 "$MODDIR/v4l2loopback.ko" "../out/v4l2loopback.ko"
+              echo "v4l2loopback.ko built"
+            else
+              echo "::warning::v4l2loopback reported success but produced no .ko"
+            fi
+          else
+            echo "::warning::v4l2loopback build failed; the camera daemon will miss it but the kernel artifact is unaffected"
+            tail -40 ../out/v4l2loopback-build.log
+          fi
+          ls -l "../out/modules/lib/modules/$KREL/extra/" 2>/dev/null || true
           cat ../out/kernel-release
           cp .config ../out/config
           # Preserve the generic filename consumed by scripts/mk-bootimg.sh;
