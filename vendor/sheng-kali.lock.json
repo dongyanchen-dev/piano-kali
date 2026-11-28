@@ -1,7 +1,0 @@
-{
-  "upstream": "https://github.com/LuKeyC-NetSEC/sheng-kali-linux",
-  "commit": "7fea89edb879e948bc2f6ca2ff221013c26a0682",
-  "tag": null,
-  "fetched": "2026-11-22",
-  "policy": "clone at commit, never copy author HOME or secrets"
-}
