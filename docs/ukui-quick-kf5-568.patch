@@ -1,0 +1,146 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 598bfbc..fcb0213 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -25,7 +25,7 @@ add_subdirectory(core)
+ add_subdirectory(items)
+ add_subdirectory(platform)
+ add_subdirectory(framework)
+-add_subdirectory(modules)
++# add_subdirectory(modules)  # 缩略图模块用发行版现成的
+ add_subdirectory(cmake-extend)
+ 
+ set(CMAKE_CONFIG_INSTALL_DIR "/usr/share/cmake/ukui-quick")
+diff --git a/platform/ukui/heartbeat/keep-alive-client.cpp b/platform/ukui/heartbeat/keep-alive-client.cpp
+index ebd2469..929b2b3 100644
+--- a/platform/ukui/heartbeat/keep-alive-client.cpp
++++ b/platform/ukui/heartbeat/keep-alive-client.cpp
+@@ -15,6 +15,7 @@
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ 
++#include <unistd.h>
+ #include "keep-alive-client.h"
+ #include <QSocketNotifier>
+ #include <QDebug>
+diff --git a/platform/wayland/kywc-capture-manager.cpp b/platform/wayland/kywc-capture-manager.cpp
+index 2d536ed..2ada9fe 100644
+--- a/platform/wayland/kywc-capture-manager.cpp
++++ b/platform/wayland/kywc-capture-manager.cpp
+@@ -116,7 +116,7 @@ void KywcCaptureFrame::releaseBuffer(uint32_t wantBuffer)
+         return;
+     }
+     kywc_capture_frame_v1_release_buffer(d->frame, wantBuffer);
+-    wl_display_flush(wl_proxy_get_display(d->frame));
++    // 麒麟 wayland-client 1.18 无 wl_proxy_get_display，跳过 flush
+ 
+     const int planeCount = std::clamp(d->currentBuffer.n_planes, 0, 4);
+     for (int i = 0; i < planeCount; i++) {
+diff --git a/platform/window-helper.cpp b/platform/window-helper.cpp
+index 08005f4..ce14653 100644
+--- a/platform/window-helper.cpp
++++ b/platform/window-helper.cpp
+@@ -213,13 +213,13 @@ void WindowProxyPrivate::setWindowTypeX11()
+             t = NET::CriticalNotification;
+             break;
+         case WindowType::SystemWindow:
+-            t = NET::SystemWindow;
++            t = NET::Normal;  // KF5 5.68 无 SystemWindow
+             break;
+         case WindowType::OnScreenDisplay:
+             t = NET::OnScreenDisplay;
+             break;
+         case WindowType::AppletPopup:
+-            t = NET::AppletPopup;
++            t = NET::PopupMenu;  // KF5 5.68 无 AppletPopup
+             break;
+         case WindowType::ScreenLockNotification:
+             t = NET::CriticalNotification;
+@@ -597,7 +597,7 @@ void WindowProxy::slideWindow(QWindow *window, WindowProxy::SlideFromEdge fromEd
+             break;
+     }
+ 
+-    KWindowEffects::slideWindow(window, fromLocation, offset);
++    KWindowEffects::slideWindow(window->winId(), fromLocation, offset);
+ }
+ 
+ void WindowProxy::slideWindow(WindowProxy::SlideFromEdge fromEdge, int offset)
+@@ -608,12 +608,12 @@ void WindowProxy::slideWindow(WindowProxy::SlideFromEdge fromEdge, int offset)
+     }
+     d->m_slideFromEdge = fromEdge;
+     d->m_slideOffset = offset;
+-    WindowProxy::slideWindow(d->m_window, fromEdge, offset);
++    // KF5 5.68 无 QWindow* 重载，跳过滑入动画
+ }
+ 
+ void WindowProxy::setBlurRegion(QWindow *window, bool enable, const QRegion &region)
+ {
+-    KWindowEffects::enableBlurBehind(window, enable, region);
++    Q_UNUSED(window) Q_UNUSED(enable) Q_UNUSED(region)  // KF5 5.68 shim
+ }
+ 
+ void WindowProxy::setBlurRegion(bool enable, const QRegion &region)
+@@ -628,7 +628,7 @@ void WindowProxy::setBlurRegion(bool enable, const QRegion &region)
+         }
+         d->setBlurBehind();
+     } else {
+-        KWindowEffects::enableBlurBehind(d->m_window, enable, region);
++        // KF5 5.68 无此重载
+     }
+ }
+ 
+@@ -859,7 +859,7 @@ bool WindowProxy2::eventFilter(QObject *watched, QEvent *event)
+                 d->m_needResetProp = false;
+             case QEvent::Show:
+                 d->setupProp();
+-                KWindowEffects::slideWindow(window(), d->m_fromLocation, d->m_offset);
++                KWindowEffects::slideWindow(window()->winId(), d->m_fromLocation, d->m_offset);
+                 break;
+             case QEvent::Hide:
+                 d->m_needResetProp = true;
+@@ -971,7 +971,7 @@ void WindowProxy2::setSlideWindowArgs(WindowProxy::SlideFromEdge fromEdge, int o
+     }
+     d->m_fromLocation = fromLocation;
+     d->m_offset = offset;
+-    KWindowEffects::slideWindow(window(), d->m_fromLocation, d->m_offset);
++    KWindowEffects::slideWindow(window()->winId(), d->m_fromLocation, d->m_offset);
+ }
+ 
+ QScreen* WindowProxy2::currentScreen()
+diff --git a/platform/wm-impl-x11.cpp b/platform/wm-impl-x11.cpp
+index 94c46c8..9b5eb41 100644
+--- a/platform/wm-impl-x11.cpp
++++ b/platform/wm-impl-x11.cpp
+@@ -80,13 +80,13 @@ void WMImplX11::setWindowType(WindowType::Type type)
+             t = NET::CriticalNotification;
+             break;
+         case WindowType::SystemWindow:
+-            t = NET::AppletPopup;
++            t = NET::PopupMenu;
+             break;
+         case WindowType::OnScreenDisplay:
+             t = NET::OnScreenDisplay;
+             break;
+         case WindowType::AppletPopup:
+-            t = NET::AppletPopup;
++            t = NET::PopupMenu;
+             break;
+         case WindowType::ScreenLockNotification:
+             t = NET::CriticalNotification;
+diff --git a/platform/xcb-window-manager.cpp b/platform/xcb-window-manager.cpp
+index df2b75e..a527d9a 100644
+--- a/platform/xcb-window-manager.cpp
++++ b/platform/xcb-window-manager.cpp
+@@ -344,7 +344,11 @@ void XcbWindowManager::setStartupGeometry(const QString &wid, QQuickItem *item)
+         return;
+     }
+     NETWinInfo info(QX11Info::connection(), wid.toInt(), item->window()->winId(), NET::WMIconGeometry, {}, NET::Client);
+-    info.setIconGeometry(QRect(item->mapToGlobal({0, 0}).toPoint(), item->size().toSize()));
++    QRect g(item->mapToGlobal({0, 0}).toPoint(), item->size().toSize());
++    NETRect nr;
++    nr.pos.x = g.x(); nr.pos.y = g.y();
++    nr.size.width = g.width(); nr.size.height = g.height();
++    info.setIconGeometry(nr);
+ }
+ 
+ void XcbWindowManager::setMinimizedGeometry(const QString &wid, QQuickItem *item)
