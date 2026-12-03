@@ -241,6 +241,24 @@ jobs:
           python3 tools/apply-gpu-reclaim-fixes.py --kernel-tree piano \
             --report out/gpu-reclaim-fixes.json
 
+      - name: Apply the local piano fixes from the tablet tree
+        run: |
+          # These fixes only ever lived in the tablet's working tree, so every
+          # CI build silently shipped without them. They are tracked here as a
+          # patch so the rebased tree stays reproducible.
+          for p in kernel/patches/local/*.patch; do
+            echo "== $p"
+            patch -p1 -d piano -N --batch --fuzz=3 < "$p" || true
+          done
+          # A silent skip is worse than a red build: prove the deltas landed.
+          grep -q "Xiaomi Pad 8 Pro (SM8750)" piano/arch/arm64/kernel/cpuinfo.c || {
+            echo "::error::cpuinfo Hardware line missing"; exit 1; }
+          if find piano -name '*.rej' | head -5 | grep -q .; then
+            echo "::error::local fixes left rejects:"; find piano -name '*.rej' | head -10
+            exit 1
+          fi
+          echo "local fixes applied"
+
       - name: Patch the GPU chip id reported to userspace
         run: |
           # MSM_PARAM_CHIP_ID ORs the GPU speedbin into the high 32 bits when
