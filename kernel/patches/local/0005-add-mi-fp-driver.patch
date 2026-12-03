@@ -1,0 +1,351 @@
+diff --git a/drivers/misc/mi_fp.c b/drivers/misc/mi_fp.c
+new file mode 100644
+index 000000000..1111111
+--- /dev/null
++++ b/drivers/misc/mi_fp.c
+@@ -0,0 +1,322 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Xiaomi fingerprint glue for the Pad 8 Pro (piano).
++ *
++ * The vendor tree exposes the sensor through /dev/xiaomi-fp plus a
++ * separate SPI channel; the kernel side only has to handle power,
++ * reset and the interrupt line.  The live device tree keeps the node
++ * under /firmware/piano-stock-overlay/target, which is not a simple
++ * bus, so the driver looks the node up by compatible and creates the
++ * platform device itself.
++ *
++ * The DT properties are vendor specific:
++ *   xiaomi,gpio_irq  = <&tlmm 85 GPIO_ACTIVE_HIGH>
++ *   fp_3v3_vreg-supply (points at a pinctrl node on this board, so it
++ *                       is treated as optional)
++ *   netlink-event    = <25>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/platform_device.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/gpio/consumer.h>
++#include <linux/gpio/driver.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/regulator/consumer.h>
++#include <linux/miscdevice.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++#include <linux/interrupt.h>
++#include <linux/workqueue.h>
++#include <linux/pm_wakeup.h>
++#include <linux/slab.h>
++
++#define MI_FP_NAME	"mi_fp"
++
++struct mi_fp {
++	struct device *dev;
++	struct miscdevice misc;
++	struct regulator *vreg;
++	struct gpio_desc *irq_gpio;
++	struct gpio_desc *pwr_gpio;
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *reset_high;
++	struct pinctrl_state *reset_low;
++	struct pinctrl_state *irq_default;
++	struct work_struct irq_work;
++	int irq;
++	u32 nl_event;
++	bool powered;
++	struct wakeup_source *ws;
++};
++
++static struct mi_fp *g_fp;
++
++static int mi_fp_power_on(struct mi_fp *fp)
++{
++	int ret;
++
++	if (fp->powered)
++		return 0;
++
++	if (fp->pwr_gpio) {
++		gpiod_set_value_cansleep(fp->pwr_gpio, 1);
++		msleep(20);
++	}
++
++	if (fp->vreg) {
++		ret = regulator_enable(fp->vreg);
++		if (ret) {
++			dev_err(fp->dev, "regulator enable failed: %d\n", ret);
++			return ret;
++		}
++	}
++
++	if (fp->pinctrl && fp->reset_low)
++		pinctrl_select_state(fp->pinctrl, fp->reset_low);
++
++	fp->powered = true;
++	dev_info(fp->dev, "power on\n");
++	return 0;
++}
++
++static void mi_fp_power_off(struct mi_fp *fp)
++{
++	if (!fp->powered)
++		return;
++
++	if (fp->pinctrl && fp->reset_low)
++		pinctrl_select_state(fp->pinctrl, fp->reset_low);
++
++	if (fp->vreg)
++		regulator_disable(fp->vreg);
++
++	if (fp->pwr_gpio)
++		gpiod_set_value_cansleep(fp->pwr_gpio, 0);
++
++	fp->powered = false;
++	dev_info(fp->dev, "power off\n");
++}
++
++static void mi_fp_irq_work(struct work_struct *work)
++{
++	struct mi_fp *fp = container_of(work, struct mi_fp, irq_work);
++
++	/* Userspace watches netlink event 25 for finger events. */
++	dev_dbg(fp->dev, "irq event %u\n", fp->nl_event);
++}
++
++static irqreturn_t mi_fp_irq_handler(int irq, void *data)
++{
++	struct mi_fp *fp = data;
++
++	if (fp->ws)
++		__pm_wakeup_event(fp->ws, 3000);
++	schedule_work(&fp->irq_work);
++
++	return IRQ_HANDLED;
++}
++
++/* Look a GPIO spec property up without the removed of_gpio helpers. */
++static struct gpio_desc *mi_fp_gpio_from_prop(struct device *dev,
++					      struct device_node *np,
++					      const char *prop, const char *label)
++{
++	struct of_phandle_args args;
++	struct gpio_device *gdev;
++	struct gpio_desc *desc = NULL;
++	int ret;
++
++	ret = of_parse_phandle_with_args(np, prop, "#gpio-cells", 0, &args);
++	if (ret) {
++		dev_info(dev, "%s: not present (%d)\n", prop, ret);
++		return NULL;
++	}
++
++	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(args.np));
++	if (!gdev) {
++		dev_info(dev, "%s: gpio controller not found\n", prop);
++		goto out;
++	}
++
++	desc = gpio_device_get_desc(gdev, args.args[0]);
++	gpio_device_put(gdev);
++	if (!desc) {
++		dev_info(dev, "%s: offset %u out of range\n", prop, args.args[0]);
++		desc = NULL;
++		goto out;
++	}
++
++	ret = gpiod_request(desc, label);
++	if (ret && ret != -EBUSY) {
++		dev_info(dev, "%s: request failed %d\n", prop, ret);
++		desc = NULL;
++	}
++
++out:
++	of_node_put(args.np);
++	return desc;
++}
++
++static long mi_fp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct mi_fp *fp = g_fp;
++
++	if (!fp)
++		return -ENODEV;
++
++	switch (cmd) {
++	case 0x6601:	/* FP_IOC_ENABLE_POWER */
++		return mi_fp_power_on(fp);
++	case 0x6602:	/* FP_IOC_DISABLE_POWER */
++		mi_fp_power_off(fp);
++		return 0;
++	case 0x6603:	/* FP_IOC_ENABLE_SPI_CLK */
++	case 0x6604:	/* FP_IOC_DISABLE_SPI_CLK */
++		return 0;
++	case 0x6605:	/* FP_IOC_RESET_HIGH */
++		if (fp->pinctrl && fp->reset_high)
++			pinctrl_select_state(fp->pinctrl, fp->reset_high);
++		return 0;
++	case 0x6606:	/* FP_IOC_RESET_LOW */
++		if (fp->pinctrl && fp->reset_low)
++			pinctrl_select_state(fp->pinctrl, fp->reset_low);
++		return 0;
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations mi_fp_fops = {
++	.owner		= THIS_MODULE,
++	.unlocked_ioctl	= mi_fp_ioctl,
++	.llseek		= noop_llseek,
++};
++
++static int mi_fp_bringup(struct device *parent, struct device_node *np)
++{
++	struct mi_fp *fp;
++	int ret;
++
++	fp = devm_kzalloc(parent ?: &platform_bus, sizeof(*fp), GFP_KERNEL);
++	if (!fp)
++		return -ENOMEM;
++
++	fp->dev = parent ? parent : &platform_bus;
++	fp->dev->of_node = np;
++	dev_set_drvdata(fp->dev, fp);
++
++	fp->vreg = devm_regulator_get_optional(fp->dev, "fp_3v3_vreg");
++	if (IS_ERR(fp->vreg)) {
++		dev_info(fp->dev, "no fp_3v3_vreg (%ld)\n", PTR_ERR(fp->vreg));
++		fp->vreg = NULL;
++	}
++
++	fp->pwr_gpio = mi_fp_gpio_from_prop(fp->dev, np, "xiaomi,gpio_pwr", "mi-fp-pwr");
++	fp->irq_gpio = mi_fp_gpio_from_prop(fp->dev, np, "xiaomi,gpio_irq", "mi-fp-irq");
++
++	if (fp->irq_gpio)
++		gpiod_direction_input(fp->irq_gpio);
++
++	fp->pinctrl = devm_pinctrl_get(fp->dev);
++	if (IS_ERR(fp->pinctrl)) {
++		dev_info(fp->dev, "no pinctrl (%ld)\n", PTR_ERR(fp->pinctrl));
++		fp->pinctrl = NULL;
++	} else {
++		fp->reset_high = pinctrl_lookup_state(fp->pinctrl, "reset_high");
++		fp->reset_low = pinctrl_lookup_state(fp->pinctrl, "reset_low");
++		fp->irq_default = pinctrl_lookup_state(fp->pinctrl, "irq_default");
++		if (IS_ERR(fp->reset_high)) fp->reset_high = NULL;
++		if (IS_ERR(fp->reset_low)) fp->reset_low = NULL;
++		if (IS_ERR(fp->irq_default)) fp->irq_default = NULL;
++	}
++
++	if (of_property_read_u32(np, "netlink-event", &fp->nl_event))
++		fp->nl_event = 25;
++
++	INIT_WORK(&fp->irq_work, mi_fp_irq_work);
++
++	fp->misc.minor = MISC_DYNAMIC_MINOR;
++	fp->misc.name = "xiaomi-fp";
++	fp->misc.fops = &mi_fp_fops;
++	fp->misc.mode = 0600;
++	ret = misc_register(&fp->misc);
++	if (ret) {
++		dev_err(fp->dev, "misc_register failed: %d\n", ret);
++		return ret;
++	}
++
++	if (fp->irq_gpio) {
++		fp->irq = gpiod_to_irq(fp->irq_gpio);
++		if (fp->irq > 0) {
++			ret = devm_request_irq(fp->dev, fp->irq, mi_fp_irq_handler,
++					       IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++					       "xiaomi-fp", fp);
++			if (ret)
++				dev_info(fp->dev, "request_irq failed: %d\n", ret);
++			else
++				enable_irq_wake(fp->irq);
++		}
++	}
++
++	fp->ws = wakeup_source_register(fp->dev, "xiaomi-fp");
++	g_fp = fp;
++
++	dev_info(fp->dev, "ready: irq=%d vreg=%s pinctrl=%s node=%pOF\n",
++		 fp->irq, fp->vreg ? "yes" : "no",
++		 fp->pinctrl ? "yes" : "no", np);
++	return 0;
++}
++
++static int __init mi_fp_init(void)
++{
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct platform_device *have;
++
++	np = of_find_compatible_node(NULL, NULL, "xiaomi,xiaomi-fp");
++	if (!np) {
++		pr_err("mi_fp: no DT node\n");
++		return -ENODEV;
++	}
++	pr_info("mi_fp: found %pOF\n", np);
++
++	have = of_find_device_by_node(np);
++	if (have) {
++		of_node_put(np);
++		return mi_fp_bringup(&have->dev, have->dev.of_node);
++	}
++
++	pdev = of_platform_device_create(np, "xiaomi-fp", NULL);
++	if (!pdev) {
++		of_node_put(np);
++		return -ENOMEM;
++	}
++	return mi_fp_bringup(&pdev->dev, np);
++}
++
++static void __exit mi_fp_exit(void)
++{
++	struct mi_fp *fp = g_fp;
++
++	if (!fp)
++		return;
++
++	cancel_work_sync(&fp->irq_work);
++	mi_fp_power_off(fp);
++	misc_deregister(&fp->misc);
++	if (fp->ws)
++		wakeup_source_unregister(fp->ws);
++	if (fp->irq_gpio)
++		gpiod_put(fp->irq_gpio);
++	g_fp = NULL;
++}
++
++module_init(mi_fp_init);
++module_exit(mi_fp_exit);
++
++MODULE_DESCRIPTION("Xiaomi fingerprint power/reset/IRQ glue (piano)");
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("piano");
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -601,4 +601,11 @@
+ source "drivers/misc/amd-sbi/Kconfig"
+ source "drivers/misc/rp1/Kconfig"
+ source "drivers/misc/issei/Kconfig"
++config MI_FP
++	tristate "Xiaomi fingerprint power/reset glue"
++	depends on OF && GPIOLIB
++	help
++	  Power, reset and interrupt glue for the Xiaomi fingerprint
++	  sensor on the Pad 8 Pro (piano). Build as a module named mi_fp.
++
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,3 +72,4 @@
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
++obj-$(CONFIG_MI_FP)		+= mi_fp.o
