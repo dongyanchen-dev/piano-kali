@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: piano <piano@local>
+Date: Wed, 3 Dec 2026 22:50:00 +0800
+Subject: [PATCH] power: supply: xiaomi_mca: raise stage bus current target
+
+The SC8541 stage target was capped at 8000/2 - band = 3800 mA, so the
+charge pump never asked the source for more than ~3.3 A even on a
+verified 67 W MiPPS contract (dmesg: "bus target 3800 mA", observed
+3300/3313 mA). The stage itself allows 12 A battery current with a
+7 A bus OCP, so a 4.6 A bus target stays well inside hardware limits
+while letting a 100 W adapter actually be used.
+
+Measured before: battery 9900/12000 mA, bus 3300/3313 mA, APDO 11 V 6.1 A.
+---
+ drivers/power/supply/xiaomi_mca.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/xiaomi_mca.c b/drivers/power/supply/xiaomi_mca.c
+index 0000000..1111111 100644
+--- a/drivers/power/supply/xiaomi_mca.c
++++ b/drivers/power/supply/xiaomi_mca.c
+@@ -438,7 +438,7 @@
+  * allows 12 A, with a 7 A bus OCP. Leave one regulation band below
+  * the programmed 8 A battery OCP even on a higher-current contract.
+  */
+-#define MCA_CP_STAGE_IBUS_MA	(8000 / 2 - MCA_CP_BAND_MA)
++#define MCA_CP_STAGE_IBUS_MA	(9600 / 2 - MCA_CP_BAND_MA)
+ #define MCA_CP_PAR_FCC_MAX_MA	4000
+ #define MCA_CP_PPS_MAX_MA	6000	/* current limit asked of the source */
+ #define MCA_CP_STD_PPS_MAX_MA	5000
