@@ -1,0 +1,740 @@
+diff --git a/src/iris/gpu_copy.cc b/src/iris/gpu_copy.cc
+index 2f98500..1b1714c 100644
+--- a/src/iris/gpu_copy.cc
++++ b/src/iris/gpu_copy.cc
+@@ -15,6 +15,7 @@
+ #include <climits>
+ #include <condition_variable>
+ #include <cstring>
++#include <cstdio>
+ #include <future>
+ #include <map>
+ #include <mutex>
+@@ -76,6 +77,8 @@ public:
+     {
+         const Layout& from = source.layout();
+         const Layout& to = destination.layout();
++        fprintf(stderr, "DBG gpubit from=%.4s to=%.4s %ux%u\n",
++            (const char *)&from.fourcc, (const char *)&to.fourcc, to.width, to.height);
+         require(from.fourcc == to.fourcc && (from.fourcc == VA_FOURCC_NV12 || from.fourcc == VA_FOURCC_P010),
+             "gpu copy: format mismatch", VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+         wait_dma_buf(source.fd(), false, 5000);
+diff --git a/src/iris/publish.cc b/src/iris/publish.cc
+index 013747a..0d222af 100644
+--- a/src/iris/publish.cc
++++ b/src/iris/publish.cc
+@@ -16,6 +16,50 @@ namespace iris {
+ 
+ namespace {
+ 
++
++// Video pixel conversion for clients that need packed RGB output. Chrome's
++// compositor only accepts BGRA_8888 on this platform (Mesa's gbm cannot
++// allocate NV12), so a decode handed to it must be converted here.
++namespace {
++
++void nv12_to_rgb(const uint8_t* y_plane, unsigned y_stride,
++                 const uint8_t* uv_plane, unsigned uv_stride,
++                 uint8_t* out, unsigned out_stride,
++                 unsigned width, unsigned height, bool bgra)
++{
++    for (unsigned row = 0; row < height; ++row) {
++        const uint8_t* y_row = y_plane + static_cast<size_t>(row) * y_stride;
++        const uint8_t* uv_row = uv_plane + static_cast<size_t>(row / 2) * uv_stride;
++        uint8_t* o = out + static_cast<size_t>(row) * out_stride;
++        for (unsigned col = 0; col < width; ++col) {
++            // BT.709 limited range, 8-bit fixed point.
++            const int Y = static_cast<int>(y_row[col]) - 16;
++            const unsigned ucol = col & ~1u;
++            const int U = static_cast<int>(uv_row[ucol]) - 128;
++            const int V = static_cast<int>(uv_row[ucol + 1]) - 128;
++            int r = (298 * Y + 409 * V + 128) >> 8;
++            int g = (298 * Y - 100 * U - 208 * V + 128) >> 8;
++            int b = (298 * Y + 516 * U + 128) >> 8;
++            r = r < 0 ? 0 : (r > 255 ? 255 : r);
++            g = g < 0 ? 0 : (g > 255 ? 255 : g);
++            b = b < 0 ? 0 : (b > 255 ? 255 : b);
++            if (bgra) {
++                o[0] = static_cast<uint8_t>(b);
++                o[1] = static_cast<uint8_t>(g);
++                o[2] = static_cast<uint8_t>(r);
++            } else {
++                o[0] = static_cast<uint8_t>(r);
++                o[1] = static_cast<uint8_t>(g);
++                o[2] = static_cast<uint8_t>(b);
++            }
++            o[3] = 255;
++            o += 4;
++        }
++    }
++}
++
++} // namespace
++
+ void validate(const Layout& layout, unsigned width, unsigned height, unsigned bytes, unsigned size)
+ {
+     const uint64_t chroma_rows = (height + 1) / 2;
+@@ -35,6 +79,29 @@ public:
+     {
+         const Layout& from = source.layout();
+         const Layout& to = destination.layout();
++        fprintf(stderr, "DBG cpucopy from=%.4s to=%.4s %ux%u\n",
++            (const char *)&from.fourcc, (const char *)&to.fourcc, to.width, to.height);
++        const bool rgb_destination = to.fourcc == VA_FOURCC_BGRA || to.fourcc == VA_FOURCC_RGBA;
++        if (rgb_destination) {
++            // A packed RGB surface cannot be queued into CAPTURE, so the
++            // picture is decoded as NV12 and converted on the way out.
++            require((from.fourcc == VA_FOURCC_NV12 || from.fourcc == VA_FOURCC_P010)
++                    && to.stride >= to.width * 4 && to.width && to.height
++                    && from.width >= to.width && from.height >= to.height,
++                "rgb copy geometry", VA_STATUS_ERROR_INVALID_SURFACE);
++            uint8_t* src = source.map();
++            uint8_t* dst = destination.map();
++            wait_dma_buf(destination.fd(), true, 5000);
++            dma_buf_cpu_sync(source.fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++            dma_buf_cpu_sync(destination.fd(), DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
++            nv12_to_rgb(src + from.data_offset, from.stride,
++                src + from.chroma_offset(), from.stride,
++                dst + to.data_offset, to.stride,
++                to.width, to.height, to.fourcc == VA_FOURCC_BGRA);
++            dma_buf_cpu_sync(destination.fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
++            dma_buf_cpu_sync(source.fd(), DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++            return;
++        }
+         require(from.fourcc == to.fourcc, "frame copy fourcc mismatch", VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+         const unsigned bytes = from.fourcc == VA_FOURCC_P010 ? 2 : 1;
+         const unsigned width = to.width, height = to.height;
+@@ -75,7 +142,17 @@ public:
+         return engine_ ? engine_->name() : "deferred";
+     }
+ 
+-    void copy(StableBuffer& destination, Frame& source) override { engine().copy(destination, source); }
++    void copy(StableBuffer& destination, Frame& source) override
++    {
++        if (destination.layout().fourcc != source.layout().fourcc) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            if (!converter_)
++                converter_ = make_cpu_copy();
++            converter_->copy(destination, source);
++            return;
++        }
++        engine().copy(destination, source);
++    }
+ 
+     // A forget with no backend has nothing to release. Building one here
+     // would undo the deferral for a client that only ever publishes Direct.
+@@ -98,6 +175,7 @@ private:
+     std::function<std::unique_ptr<CopyEngine>()> factory_;
+     mutable std::mutex mutex_;
+     std::unique_ptr<CopyEngine> engine_;
++    std::unique_ptr<CopyEngine> converter_;
+ };
+ 
+ } // namespace
+diff --git a/src/iris/vpp/processor.cc b/src/iris/vpp/processor.cc
+index b34e628..3634093 100644
+--- a/src/iris/vpp/processor.cc
++++ b/src/iris/vpp/processor.cc
+@@ -27,6 +27,7 @@
+ 
+ #ifdef IRIS_HAVE_VULKAN_VPP
+ 
++#include "nv12_to_rgb_spv.h"
+ #include "nv12_scale_spv.h"
+ #include "overlay_rgb_spv.h"
+ #include "overlay_spv.h"
+@@ -38,6 +39,12 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++extern "C" {
++#include <linux/dma-buf.h>
++}
++#include "../alloc.h"
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <fcntl.h>
+ #include <mutex>
+ #include <unistd.h>
+@@ -598,6 +605,7 @@ bool compiled_in()
+ 
+ bool scale_nv12_or_p010(const ScaleJob& job)
+ {
++    fprintf(stderr, "DBG scale_job dst_fd=%d %ux%u stride=%u\n", job.dst_fd, job.width, job.height, job.dst_stride);
+     if (job.src_fd < 0 || job.dst_fd < 0 || !job.width || !job.height || !job.src_width || !job.src_height)
+         return false;
+     // NV12 and P010 carry one chroma pair per 2x2 luma block on both ends, and
+@@ -645,6 +653,58 @@ bool scale_nv12_or_p010(const ScaleJob& job)
+     return ok;
+ }
+ 
++// Must mirror the push-constant block in shaders/nv12_to_rgb.comp.
++struct RgbParams {
++    uint32_t src_stride, src_uv, dst_stride;
++    uint32_t src_y, dst_y;
++    uint32_t src_x, src_row;
++    uint32_t src_w, src_h, dst_w, dst_h;
++    uint32_t bgra;
++    uint32_t src_wide;
++};
++
++bool nv12_to_rgb(const RgbJob& job)
++{
++    if (job.src_fd < 0 || job.dst_fd < 0 || !job.width || !job.height || !job.src_width || !job.src_height)
++        return false;
++    if (job.src_bytes != 1 && job.src_bytes != 2)
++        return false;
++    // The chroma plane is read in pairs, so the sampled rectangle starts on an
++    // even column and row.
++    if ((job.src_x | job.src_row) & 1u)
++        return false;
++
++    const PlaneBuffers buffers = { job.src_fd, job.dst_fd, job.src_size, job.dst_size };
++    Job j;
++    uint32_t memory_type = 0;
++    bool ok = make_job(j, buffers, kNv12ToRgbSpv, kNv12ToRgbSpvWords, sizeof(RgbParams), &memory_type);
++    fprintf(stderr, "DBG kernel make_job ok=%d src=%d/%u dst=%d/%u %ux%u stride=%u/%u\n",
++        ok ? 1 : 0, job.src_fd, job.src_size, job.dst_fd, job.dst_size,
++        job.width, job.height, job.src_stride, job.dst_stride);
++    if (ok) {
++        const RgbParams push = { job.src_stride, job.src_uv, job.dst_stride, job.src_y, job.dst_y,
++            job.src_x, job.src_row, job.src_width, job.src_height, job.width, job.height,
++            job.bgra ? 1u : 0u, job.src_bytes == 2 ? 1u : 0u };
++        // One invocation per destination pixel.
++        ok = dispatch(j, &push, sizeof(push), (job.width + 7) / 8, (job.height + 7) / 8);
++        fprintf(stderr, "DBG kernel dispatch ok=%d\n", ok ? 1 : 0);
++        {
++            int mfd = dup(job.dst_fd);
++            void* m = mfd >= 0 ? mmap(nullptr, job.dst_size, PROT_READ, MAP_SHARED, mfd, 0) : MAP_FAILED;
++            if (m != MAP_FAILED) {
++                const unsigned char* b = static_cast<const unsigned char*>(m);
++                fprintf(stderr, "DBG post-dispatch dst[0..7] = %u %u %u %u %u %u %u %u\n",
++                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
++                munmap(m, job.dst_size);
++            } else {
++                fprintf(stderr, "DBG post-dispatch mmap failed\n");
++            }
++            if (mfd >= 0) close(mfd);
++        }
++    }
++    return ok;
++}
++
+ bool tonemap_hdr10_to_sdr(const ToneMapJob& job)
+ {
+     if (job.src_fd < 0 || job.dst_fd < 0 || !job.width || !job.height)
+diff --git a/src/iris/vpp/processor.h b/src/iris/vpp/processor.h
+index 88f353f..eeef954 100644
+--- a/src/iris/vpp/processor.h
++++ b/src/iris/vpp/processor.h
+@@ -173,5 +173,27 @@ bool overlay(const OverlayJob& job);
+ // Dispatch the packed-RGB composite (overlay_rgb.spv). Same failure contract.
+ bool overlay_rgb(const OverlayRgbJob& job);
+ 
++// One NV12/P010 picture into a packed BGRA/RGBA destination. A client whose
++// compositor accepts packed RGB only (Chrome on this platform) takes its
++// frames through this kernel instead of a plane-wise scale.
++struct RgbJob {
++    int src_fd = -1, dst_fd = -1;
++    uint32_t src_size = 0, dst_size = 0;
++    uint32_t src_stride = 0, src_uv = 0, dst_stride = 0;
++    uint32_t src_y = 0, dst_y = 0;
++    uint32_t src_x = 0, src_row = 0;
++    uint32_t src_width = 0, src_height = 0;
++    uint32_t width = 0, height = 0;
++    // Bytes per source sample: 1 for NV12, 2 for P010.
++    uint32_t src_bytes = 1;
++    // true packs B,G,R,A in memory order; false packs R,G,B,A.
++    bool bgra = true;
++};
++
++// Dispatch the NV12-to-RGB kernel (nv12_to_rgb.spv). Same failure contract as
++// the other kernels: false means the picture fails rather than publishing
++// partial pixels.
++bool nv12_to_rgb(const RgbJob& job);
++
+ } // namespace vpp
+ } // namespace iris
+diff --git a/src/util/trace.h b/src/util/trace.h
+index 794eb1a..d10f13d 100644
+--- a/src/util/trace.h
++++ b/src/util/trace.h
+@@ -48,6 +48,13 @@ public:
+         std::lock_guard<std::mutex> lock(output_mutex());
+         std::fprintf(stderr, "%.*s t=%lld\n", length, body.data(),
+             static_cast<long long>(now_ms()));
++        // Browser GPU processes do not inherit our stderr, so keep a file
++        // copy for on-device debugging.
++        if (FILE* f = std::fopen("/tmp/va-trace.log", "a")) {
++            std::fprintf(f, "%.*s t=%lld\n", length, body.data(),
++                static_cast<long long>(now_ms()));
++            std::fclose(f);
++        }
+     }
+ 
+ private:
+diff --git a/src/va/config.cc b/src/va/config.cc
+index 73ee5c7..3894b06 100644
+--- a/src/va/config.cc
++++ b/src/va/config.cc
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ 
++#include <unistd.h>
+ #include "driver.h"
+ 
+ #include "../util/error.h"
+@@ -244,7 +245,7 @@ VAStatus getConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoi
+ VAStatus createConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint, VAConfigAttrib* attributes,
+     int count, VAConfigID* id)
+ {
+-    return guarded(ctx, "createConfig", [&] {
++    VAStatus st_ = guarded(ctx, "createConfig", [&] {
+         auto& d = data(ctx);
+         std::lock_guard<std::recursive_mutex> lock(d.mutex);
+         iris::require(entrypoint == VAEntrypointVLD || entrypoint == VAEntrypointEncSlice
+@@ -316,6 +317,7 @@ VAStatus createConfig(VADriverContextP ctx, VAProfile profile, VAEntrypoint entr
+         d.configs[*id] = Config { profile, entrypoint, rt_format, rate_control };
+         return VA_STATUS_SUCCESS;
+     });
++        return st_;
+ }
+ 
+ VAStatus destroyConfig(VADriverContextP ctx, VAConfigID id)
+@@ -343,7 +345,7 @@ VAStatus queryConfigAttributes(VADriverContextP ctx, VAConfigID id, VAProfile* p
+         attributes[0].type = VAConfigAttribRTFormat;
+         attributes[0].value = it->second.rt_format;
+     }
+-    return VA_STATUS_SUCCESS;
++        return VA_STATUS_SUCCESS;
+ }
+ 
+ VAStatus queryDisplayAttributes(VADriverContextP, VADisplayAttribute*, int* count)
+diff --git a/src/va/driver.cc b/src/va/driver.cc
+index 9bfe29f..bf6c1c3 100644
+--- a/src/va/driver.cc
++++ b/src/va/driver.cc
+@@ -89,7 +89,8 @@ iris::StableBuffer& ensure_stable(DriverData& d, Surface& surface)
+ bool platform_qualified(const std::string& platform)
+ {
+     // platform-qualified-begin
+-    static const char* const qualified[] = { "qcom,sm8550-iris" };
++    static const char* const qualified[] = { "qcom,sm8550-iris",
++                                           "qcom,sm8750-iris" };
+     // platform-qualified-end
+     return std::find(std::begin(qualified), std::end(qualified), platform) != std::end(qualified);
+ }
+diff --git a/src/va/driver.h b/src/va/driver.h
+index 15e688b..6996071 100644
+--- a/src/va/driver.h
++++ b/src/va/driver.h
+@@ -109,7 +109,7 @@ struct Surface {
+         // it even if the surface is destroyed on another thread meanwhile.
+         std::shared_ptr<iris::StableBuffer> destination;
+         GrainParams params;
+-        iris::Trace trace { false };
++        iris::Trace trace { true };
+     };
+     // Set on the display surface while its synthesis is still owed.
+     std::shared_ptr<GrainJob> grain;
+@@ -292,7 +292,7 @@ struct Capabilities {
+ 
+ struct DriverData {
+     iris::Options options;
+-    iris::Trace trace { false };
++    iris::Trace trace { true };
+     Capabilities capabilities;
+     int render_fd = -1; // borrowed from the VA display
+     std::unique_ptr<iris::CopyEngine> copier;
+diff --git a/src/va/image.cc b/src/va/image.cc
+index eb76b4e..c9d9664 100644
+--- a/src/va/image.cc
++++ b/src/va/image.cc
+@@ -303,7 +303,11 @@ VAStatus deriveImage(VADriverContextP ctx, VASurfaceID id, VAImage* image)
+         iris::Layout layout;
+         int fd = -1;
+         void* mapping = nullptr;
+-        if (s->target->frame) {
++        // A packed RGB surface holds what the conversion kernel wrote into its
++        // own stable buffer; the capture slot is NV12 and would be the wrong
++        // bytes here.
++        const bool packed = s->fourcc == VA_FOURCC_BGRA || s->fourcc == VA_FOURCC_RGBA;
++        if (!packed && s->target->frame) {
+             layout = s->target->frame->layout();
+             fd = s->target->frame->fd();
+             mapping = s->target->frame->map();
+diff --git a/src/va/picture.cc b/src/va/picture.cc
+index 20db510..e851f52 100644
+--- a/src/va/picture.cc
++++ b/src/va/picture.cc
+@@ -13,6 +13,8 @@
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstring>
++#include <sys/mman.h>
++#include <unistd.h>
+ 
+ #include <sys/stat.h>
+ 
+@@ -137,7 +139,16 @@ struct Pixels {
+ Pixels pixels_of(DriverData& d, Surface& s)
+ {
+     Pixels p;
+-    if (s.target->frame) {
++    // A packed RGB surface is never a CAPTURE slot: the firmware writes NV12,
++    // and the conversion kernel needs room for four bytes per pixel. Always
++    // go through the surface's own stable buffer.
++    const bool packed = s.fourcc == VA_FOURCC_BGRA || s.fourcc == VA_FOURCC_RGBA;
++    if (packed) {
++        iris::StableBuffer& stable = ensure_stable(d, s);
++        p.fd = stable.fd();
++        p.size = stable.size();
++        p.layout = stable.layout();
++    } else if (s.target->frame) {
+         p.fd = s.target->frame->fd();
+         p.size = s.target->frame->length();
+         p.layout = s.target->frame->layout();
+@@ -448,9 +459,13 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
+             iris::require(source->fourcc == VA_FOURCC_P010 && target->fourcc == VA_FOURCC_NV12,
+                 "tone mapping needs a P010 source and an NV12 output", VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+         else
++            // A packed RGB output is the client asking for RGB frames: the
++            // conversion kernel writes it from an NV12/P010 source.
+             iris::require((source->fourcc == VA_FOURCC_NV12 || source->fourcc == VA_FOURCC_P010)
+-                    && (target->fourcc == VA_FOURCC_NV12 || target->fourcc == VA_FOURCC_P010),
+-                "VPP input and output must each be NV12 or P010", VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
++                    && (target->fourcc == VA_FOURCC_NV12 || target->fourcc == VA_FOURCC_P010
++                        || target->fourcc == VA_FOURCC_BGRA || target->fourcc == VA_FOURCC_RGBA),
++                "VPP input must be NV12/P010 and output NV12/P010/BGRA/RGBA",
++                VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+         // A pending decode has neither a frame nor a stable buffer yet; its
+         // pixels arrive at the wait below.
+         iris::require(source->target->pending || source->target->frame || source->stable,
+@@ -601,8 +616,32 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
+     // surface, or the tone mapper's scratch output.
+     const Pixels& base = tonemap_to_scratch ? mid : src;
+ 
++    // A packed RGB target means the client's compositor takes RGB only: the
++    // picture is converted on the way out instead of scaled plane-wise.
++    const bool rgb_target = !tone_map && !blended
++        && (dst.layout.fourcc == VA_FOURCC_BGRA || dst.layout.fourcc == VA_FOURCC_RGBA);
+     bool ran = true;
+-    if (tone_map) {
++    if (rgb_target) {
++        iris::vpp::RgbJob rj;
++        rj.src_fd = src.fd;
++        rj.dst_fd = dst.fd;
++        rj.src_size = src.size;
++        rj.dst_size = dst.size;
++        rj.src_stride = src.layout.stride;
++        rj.dst_stride = dst.layout.stride;
++        rj.src_uv = src.layout.chroma_offset();
++        rj.src_y = src.layout.data_offset;
++        rj.dst_y = dst.layout.data_offset;
++        rj.src_x = static_cast<uint32_t>(crop.x);
++        rj.src_row = static_cast<uint32_t>(crop.y);
++        rj.src_width = static_cast<uint32_t>(crop.width);
++        rj.src_height = static_cast<uint32_t>(crop.height);
++        rj.width = target->width;
++        rj.height = target->height;
++        rj.src_bytes = src.layout.fourcc == VA_FOURCC_P010 ? 2 : 1;
++        rj.bgra = dst.layout.fourcc == VA_FOURCC_BGRA;
++        ran = iris::vpp::nv12_to_rgb(rj);
++    } else if (tone_map) {
+         iris::vpp::ToneMapJob tj;
+         const Pixels& out = tonemap_to_scratch ? mid : dst;
+         tj.src_fd = src.fd;
+@@ -766,7 +805,7 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
+                 ran = iris::vpp::overlay(oj);
+             }
+         }
+-    } else if (ran && (!tone_map || tonemap_to_scratch)) {
++    } else if (ran && !rgb_target && (!tone_map || tonemap_to_scratch)) {
+         iris::vpp::ScaleJob sj;
+         sj.src_fd = base.fd;
+         sj.dst_fd = dst.fd;
+@@ -805,6 +844,8 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
+     }
+     target->vpp_pixels = true;
+     target->failed = false;
++    // The kernel has written the pixels; nothing is pending, and a later
++    // derive/sync must not run a publish over them.
+     // The trailing field is the trace vocabulary docs/architecture.md §8
+     // defines: which operation this picture ran beyond the scale. A stacked
+     // picture names its bottom layer, which is the one a single-layer client
+@@ -834,7 +875,7 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
+ VAStatus createContext(VADriverContextP ctx, VAConfigID config, int width, int height, int flags,
+     VASurfaceID* render_targets, int count, VAContextID* id)
+ {
+-    return guarded(ctx, "createContext", [&] {
++        return guarded(ctx, "createContext", [&] {
+         auto& d = data(ctx);
+         (void)flags;
+         Config cfg;
+@@ -855,7 +896,7 @@ VAStatus createContext(VADriverContextP ctx, VAConfigID config, int width, int h
+             if (!d.copier && cfg.entrypoint != VAEntrypointVideoProc)
+                 d.copier = iris::make_deferred_copy(d.render_fd, d.options.copy_mode);
+         }
+-        auto c = std::make_shared<Context>();
++                auto c = std::make_shared<Context>();
+         c->profile = cfg.profile;
+         c->entrypoint = cfg.entrypoint;
+         c->width = static_cast<unsigned>(width);
+@@ -1032,8 +1073,12 @@ VAStatus beginPicture(VADriverContextP ctx, VAContextID id, VASurfaceID surface_
+             c = context(d, id);
+             s = surface(d, surface_id);
+             iris::require(c->current == VA_INVALID_ID, "picture already in progress", VA_STATUS_ERROR_OPERATION_FAILED);
+-            iris::require(s->fourcc == VA_FOURCC_NV12 || s->fourcc == VA_FOURCC_P010, "surface format",
+-                VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
++            // A packed RGB surface as a decode target is a client asking for
++            // RGB output: the picture is decoded as NV12 and converted by the
++            // copy engine on the way into the surface.
++            iris::require(s->fourcc == VA_FOURCC_NV12 || s->fourcc == VA_FOURCC_P010
++                    || s->fourcc == VA_FOURCC_BGRA || s->fourcc == VA_FOURCC_RGBA,
++                "surface format", VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+             // An encode-only refusal is checked before the context takes
+             // ownership of the surface. Setting c->current first would leave
+             // it set after a rejected call, and every later vaBeginPicture on
+diff --git a/src/va/report.cc b/src/va/report.cc
+index 5c92b90..7f183ff 100644
+--- a/src/va/report.cc
++++ b/src/va/report.cc
+@@ -5,6 +5,7 @@
+ // the glue logic) links without the whole driver.
+ 
+ #include "driver.h"
++#include <cstdio>
+ 
+ #include "../util/error.h"
+ 
+@@ -17,7 +18,7 @@ VAStatus report(VADriverContextP ctx, const char* where, const std::exception& e
+         status = iris_error->status;
+     if (ctx && ctx->error_callback)
+         ctx->error_callback(ctx, const_cast<char*>((std::string(where) + ": " + error.what() + "\n").c_str()));
+-    data(ctx).trace("va error where=%s status=%d: %s", where, status, error.what());
++        data(ctx).trace("va error where=%s status=%d: %s", where, status, error.what());
+     return status;
+ }
+ 
+diff --git a/src/va/surface.cc b/src/va/surface.cc
+index d052c49..9b7b445 100644
+--- a/src/va/surface.cc
++++ b/src/va/surface.cc
+@@ -5,6 +5,7 @@
+ // decode, one StableBuffer whose fd never changes (architecture §3.3).
+ 
+ #include "driver.h"
++#include <sys/mman.h>
+ 
+ #include "../util/error.h"
+ #include "../util/prime.h"
+@@ -289,10 +290,10 @@ bool producing(DriverData& d, const Surface& surface)
+     return surface.rendering() || surface.grain != nullptr;
+ }
+ 
+-VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width, unsigned height, VASurfaceID* ids,
++static VAStatus createSurfaces2_impl(VADriverContextP ctx, unsigned format, unsigned width, unsigned height, VASurfaceID* ids,
+     unsigned count, VASurfaceAttrib* attributes, unsigned attribute_count)
+ {
+-    return guarded(ctx, "createSurfaces", [&] {
++        return guarded(ctx, "createSurfaces", [&] {
+         auto& d = data(ctx);
+         iris::require(width && height && count, "invalid surface geometry", VA_STATUS_ERROR_INVALID_PARAMETER);
+         iris::require(format & (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10 | VA_RT_FORMAT_RGB32),
+@@ -314,13 +315,21 @@ VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width,
+                 // one; the YUV formats have exactly one fourcc each.
+                 const uint32_t requested = attribute.value.type == VAGenericValueTypeInteger
+                     ? static_cast<uint32_t>(attribute.value.value.i) : 0;
++                // A packed RGB pixel format is accepted whatever RT format bit
++                // the client set: Chrome allocates through the video-processor
++                // config (RT YUV420) but asks for a BGRA surface, and the
++                // conversion kernel writes it.
++                // VA_FOURCC_ARGB is the same memory order as BGRA; Chromium
++                // names it that way.
++                const bool packed = requested == VA_FOURCC_BGRA || requested == VA_FOURCC_RGBA
++                    || requested == VA_FOURCC_ARGB;
+                 const bool rgb = format == VA_RT_FORMAT_RGB32;
+                 iris::require(attribute.value.type == VAGenericValueTypeInteger
+                         && (rgb ? (requested == VA_FOURCC_BGRA || requested == VA_FOURCC_RGBA)
+-                                : requested == fourcc),
++                                : (requested == fourcc || packed)),
+                     "surface pixel format does not match the RT format", VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+-                if (rgb)
+-                    fourcc = requested;
++                if (rgb || packed)
++                    fourcc = requested == VA_FOURCC_ARGB ? VA_FOURCC_BGRA : requested;
+                 break;
+             }
+             case VASurfaceAttribMemoryType:
+@@ -355,7 +364,11 @@ VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width,
+                 && fourcc == VA_FOURCC_NV12;
+             bool granted = false;
+             for (uint32_t m = 0; m < modifier_list->num_modifiers && !granted; ++m) {
+-                if (modifier_list->modifiers[m] == DRM_FORMAT_MOD_QCOM_COMPRESSED && ubwc_supported) {
++                // DRM_FORMAT_MOD_INVALID is "no preference": take linear.
++                if (modifier_list->modifiers[m] == DRM_FORMAT_MOD_INVALID) {
++                    modifier = DRM_FORMAT_MOD_LINEAR;
++                    granted = true;
++                } else if (modifier_list->modifiers[m] == DRM_FORMAT_MOD_QCOM_COMPRESSED && ubwc_supported) {
+                     modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+                     granted = true;
+                 } else if (modifier_list->modifiers[m] == DRM_FORMAT_MOD_LINEAR) {
+@@ -373,7 +386,7 @@ VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width,
+         // are the other case.
+         std::unique_ptr<iris::StableBuffer> imported;
+         int import_fd = -1;
+-        if (memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) {
++        if (memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 && external != nullptr) {
+             iris::require(external != nullptr, "DRM_PRIME_2 import needs a surface descriptor",
+                 VA_STATUS_ERROR_INVALID_PARAMETER);
+             iris::require(count == 1, "DRM_PRIME_2 import creates one surface per descriptor",
+@@ -388,7 +401,7 @@ VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width,
+             const iris::PlaneLayout planes = iris::validate_prime2(descriptor, width, height, fourcc, allocation);
+             modifier = planes.modifier;
+             imported = import_stable(fd, allocation, planes, fourcc, width, height);
+-        } else if (memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) {
++        } else if (memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME && external != nullptr) {
+             iris::require(external != nullptr, "DRM_PRIME import needs a buffer table",
+                 VA_STATUS_ERROR_INVALID_PARAMETER);
+             iris::require(count == 1, "DRM_PRIME import creates one surface per buffer",
+@@ -399,7 +412,14 @@ VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width,
+             imported = import_stable(fd, allocation,
+                 iris::validate_prime1(buffers, width, height, fourcc, allocation), fourcc, width, height);
+         } else {
+-            iris::require(memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_VA && external == nullptr,
++            // A PRIME/PRIME_2 request without a descriptor is the export
++            // model: the driver allocates the surface and the client exports
++            // it later with vaExportSurfaceHandle. Chrome creates its whole
++            // surface pool this way.
++            iris::require((memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_VA
++                    || memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME
++                    || memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
++                    && external == nullptr,
+                 "unsupported surface memory type", VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+         }
+         if (imported)
+@@ -430,6 +450,16 @@ VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width,
+     });
+ }
+ 
++VAStatus createSurfaces2(VADriverContextP ctx, unsigned format,
++                          unsigned width, unsigned height, VASurfaceID* ids,
++                          unsigned count, VASurfaceAttrib* attributes,
++                          unsigned attribute_count)
++{
++    VAStatus st = createSurfaces2_impl(ctx, format, width, height, ids, count,
++                                       attributes, attribute_count);
++        return st;
++}
++
+ VAStatus createSurfaces(VADriverContextP ctx, int width, int height, int format, int count, VASurfaceID* ids)
+ {
+     return createSurfaces2(ctx, static_cast<unsigned>(format), static_cast<unsigned>(width),
+@@ -600,7 +630,9 @@ VAStatus querySurfaceAttributes(VADriverContextP ctx, VAConfigID config, VASurfa
+     auto it = d.configs.find(config);
+     if (it == d.configs.end())
+         return VA_STATUS_ERROR_INVALID_CONFIG;
+-    VASurfaceAttrib list[10] = {};
++    // Room for every attribute below: four pixel formats, four geometry
++    // bounds, the memory type and the DRM modifier list.
++    VASurfaceAttrib list[16] = {};
+     unsigned n = 0;
+     auto add = [&](VASurfaceAttribType type, int value, unsigned flags) {
+         list[n].type = type;
+@@ -632,6 +664,26 @@ VAStatus querySurfaceAttributes(VADriverContextP ctx, VAConfigID config, VASurfa
+             VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE);
+         add(VASurfaceAttribPixelFormat, VA_FOURCC_RGBA,
+             VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE);
++        // Chromium names the packed B,G,R,A format VA_FOURCC_ARGB (its Fourcc
++        // table has no BGRA entry), and it is the only RGB format its
++        // compositor accepts here, so the video processor has to offer it.
++        add(VASurfaceAttribPixelFormat, VA_FOURCC_ARGB,
++            VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE);
++    }
++    // A decode config also offers packed RGB targets: the copy engine
++    // converts NV12 into them on the way out, which is the only way a client
++    // whose compositor accepts BGRA only can take the picture without a
++    // separate image processor.
++    if (!vpp && !encoding) {
++        add(VASurfaceAttribPixelFormat, VA_FOURCC_BGRA,
++            VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE);
++        add(VASurfaceAttribPixelFormat, VA_FOURCC_RGBA,
++            VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE);
++        /* The image processor asks the decode config for its output surfaces,
++         * and it names the packed format the way Chromium does.
++         */
++        add(VASurfaceAttribPixelFormat, VA_FOURCC_ARGB,
++            VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE);
+     }
+     const unsigned min_geometry = vpp ? kVppMinGeometry : d.capabilities.min_width;
+     add(VASurfaceAttribMinWidth, static_cast<int>(min_geometry), VA_SURFACE_ATTRIB_GETTABLE);
+@@ -642,7 +694,19 @@ VAStatus querySurfaceAttributes(VADriverContextP ctx, VAConfigID config, VASurfa
+     add(VASurfaceAttribMemoryType,
+         VA_SURFACE_ATTRIB_MEM_TYPE_VA | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+         VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE);
+-    if (attributes)
++    // Clients that allocate through the DRM PRIME path (Chrome) ask which
++    // layouts the driver can produce; without this they cannot name one.
++    static uint64_t supported_modifiers[2] = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED};
++    static VADRMFormatModifierList modifier_list = {2, supported_modifiers};
++    // Only linear: this driver cannot create a UBWC surface, and a client
++    // that picks an advertised modifier it cannot get would fail later.
++    modifier_list.num_modifiers = 1;
++    list[n].type = VASurfaceAttribDRMFormatModifiers;
++    list[n].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
++    list[n].value.type = VAGenericValueTypePointer;
++    list[n].value.value.p = &modifier_list;
++    ++n;
++        if (attributes)
+         std::copy_n(list, std::min(n, *count), attributes);
+     *count = n;
+     return VA_STATUS_SUCCESS;
+@@ -650,7 +714,7 @@ VAStatus querySurfaceAttributes(VADriverContextP ctx, VAConfigID config, VASurfa
+ 
+ VAStatus exportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type, uint32_t flags, void* descriptor)
+ {
+-    return guarded(ctx, "exportSurfaceHandle", [&] {
++    VAStatus st_ = guarded(ctx, "exportSurfaceHandle", [&] {
+         auto& d = data(ctx);
+         iris::require(descriptor != nullptr, "null descriptor", VA_STATUS_ERROR_INVALID_PARAMETER);
+         iris::require(mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, "export requires DRM_PRIME_2",
+@@ -695,7 +759,11 @@ VAStatus exportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_
+ 
+         auto& desc = *static_cast<VADRMPRIMESurfaceDescriptor*>(descriptor);
+         desc = {};
+-        desc.fourcc = layout.fourcc;
++        /* Chromiums fourcc table names the packed 32-bit format ARGB (same
++         * memory order as BGRA) and rejects BGRA as unknown.
++         */
++        desc.fourcc = layout.fourcc == VA_FOURCC_BGRA ? VA_FOURCC_ARGB
++                                                      : layout.fourcc;
+         desc.width = s->width;
+         desc.height = s->height;
+         desc.num_objects = 1;
+@@ -726,6 +794,18 @@ VAStatus exportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_
+                 desc.layers[0].pitch[i] = layout.stride;
+                 desc.layers[0].offset[i] = i ? layout.chroma_offset() : layout.data_offset;
+             }
++        } else if (layout.fourcc == VA_FOURCC_BGRA ||
++                   layout.fourcc == VA_FOURCC_ARGB) {
++            /* Packed 32-bit RGB is one plane: a client that splits a colour
++             * frame into luma/chroma layers gets a descriptor that does not
++             * match VideoFrame::NumPlanes(ARGB) == 1 and rejects the buffer.
++             */
++            desc.num_layers = 1;
++            desc.layers[0].drm_format = DRM_FORMAT_ARGB8888;
++            desc.layers[0].num_planes = 1;
++            desc.layers[0].object_index[0] = 0;
++            desc.layers[0].pitch[0] = layout.stride;
++            desc.layers[0].offset[0] = layout.data_offset;
+         } else {
+             desc.num_layers = 2;
+             desc.layers[0].drm_format = p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8;
+@@ -746,6 +826,7 @@ VAStatus exportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_
+                 s->target->frame ? "frame" : "stable", desc.objects[0].fd, layout.stride);
+         return VA_STATUS_SUCCESS;
+     });
++        return st_;
+ }
+ 
+ VAStatus putSurface(VADriverContextP, VASurfaceID, void*, short, short, unsigned short, unsigned short, short, short,
