@@ -332,6 +332,7 @@ jobs:
           CONFIG_MAGIC_SYSRQ=y
           CONFIG_PSTORE=y
           CONFIG_PSTORE_RAM=y
+CONFIG_MI_FP=m
           # Backlight must be built in: if ktz8866.ko lives in a module and the
           # initramfs does not load it, the panel comes up with no backlight and
           # the tablet looks dead on arrival. piano-desktop-diag.config sets it
