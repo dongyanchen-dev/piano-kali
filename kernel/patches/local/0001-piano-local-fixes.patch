@@ -1,0 +1,388 @@
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2623,6 +2623,25 @@
+ config ARCH_SUSPEND_POSSIBLE
+ 	def_bool y
+ 
++config BUILTIN_DTB
++	bool "Built-in device tree"
++	depends on OF
++	select GENERIC_BUILTIN_DTB
++	help
++	  Embed a device tree blob into the kernel image and use it at boot
++	  instead of the one handed over by the bootloader.
++
++	  piano: the stock ABL passes its own vendor FDT, so we must override
++	  it with the DTB built from arch/arm64/boot/dts/qcom/ to make DTS
++	  changes take effect.
++
++config BUILTIN_DTB_NAME
++	string "Built-in device tree source"
++	depends on BUILTIN_DTB
++	help
++	  Path of the DTB source, relative to arch/arm64/boot/dts/,
++	  e.g. "qcom/sm8750-xiaomi-piano".
++
+ endmenu # "Power management options"
+ 
+ menu "CPU Power Management"
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-desktop.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-desktop.dts
+@@ -26,6 +26,16 @@
+ 		pinctrl-names = "default";
+ 
+ 		/*
++		 * 板载 DMIC 走 VA macro：必须把 DMIC ADC 接到 vdd-micb supply，
++		 * 否则 DAPM 不给它上电 → VA_MCLK 不开 → DMIC 无时钟 → 采不到数据。
++		 * 参考上游 glymur-crd.dtsi。
++		 */
++		audio-routing = "VA DMIC0", "vdd-micb",
++				"VA DMIC1", "vdd-micb",
++				"VA DMIC2", "vdd-micb",
++				"VA DMIC3", "vdd-micb";
++
++		/*
+ 		 * The four speaker amplifiers on the secondary TDM interface, as
+ 		 * stock runs it (backend TDM-LPAIF-RX-SECONDARY, 48 kHz, 4 x
+ 		 * 32-bit slots, slot mask 15; the vendor log shows a 6.144 MHz bit
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+@@ -2031,7 +2031,7 @@
+ 		vddrfa1p9-supply = <&vreg_pmu_rfa_1p9>;
+ 
+ 		/* Baud index 0x11 (3.2 Mbaud) in every stock gngbtnv20 NVM. */
+-		max-speed = <3200000>;
++		max-speed = <1000000>;
+ 	};
+ };
+ 
+@@ -2138,3 +2138,14 @@
+ 		#interrupt-cells = <2>;
+ 	};
+ };
++
++/*
++ * piano: enable the VA-macro SoundWire controller.
++ * Upstream leaves swr2 disabled; without it the ADSP cannot enumerate
++ * the DMIC endpoints and arecord on hw:0,2 fails with -EIO.
++ * NOTE: this only takes effect if the DTB actually reaches the kernel;
++ * ARM64 has no CONFIG_BUILTIN_DTB and ABL ignores boot.img dtb fields.
++ */
++&swr2 {
++	status = "okay";
++};
+--- a/arch/arm64/kernel/cpuinfo.c
++++ b/arch/arm64/kernel/cpuinfo.c
+@@ -267,6 +267,10 @@
+ 	seq_printf(m, "CPU part\t: 0x%03x\n", MIDR_PARTNUM(midr));
+ 	seq_printf(m, "CPU revision\t: %d\n\n", MIDR_REVISION(midr));
+ 
++	/* piano: ukui-control-center parses this line for the CPU name.
++	 * ARM64 has no "model name" and no "Hardware" by default, so the
++	 * settings panel shows "Unknown". */
++	seq_printf(m, "Hardware\t: %s\n", "Xiaomi Pad 8 Pro (SM8750)");
+ 	return 0;
+ }
+ 
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -7,6 +7,10 @@
+  */
+ 
+ #include <linux/acpi.h>
++
++#ifdef CONFIG_BUILTIN_DTB
++extern char __dtb_start[], __dtb_end[];
++#endif
+ #include <linux/arm-rsi-cmds.h>
+ #include <linux/export.h>
+ #include <linux/kernel.h>
+@@ -289,6 +293,19 @@
+ 	early_fixmap_init();
+ 	early_ioremap_init();
+ 
++#ifdef CONFIG_BUILTIN_DTB
++	/*
++	 * piano: the stock ABL hands over its own vendor FDT, which does not
++	 * match our DTS.  Force the device tree compiled into the image so
++	 * that DTS edits (bluetooth baud rate, soundwire, mic supplies...)
++	 * actually take effect.
++	 */
++	if (__dtb_start != __dtb_end) {
++		__fdt_pointer = __pa(__dtb_start);
++		pr_info("piano: using built-in device tree (%td bytes)\n",
++			__dtb_end - __dtb_start);
++	}
++#endif
+ 	setup_machine_fdt(__fdt_pointer);
+ 
+ 	/*
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -395,8 +395,40 @@
+ 	WARN_ON(!IS_ALIGNED((unsigned long)lm_init_begin, PAGE_SIZE));
+ 	WARN_ON(!IS_ALIGNED((unsigned long)lm_init_end, PAGE_SIZE));
+ 
++#ifdef CONFIG_BUILTIN_DTB
++	{
++		/*
++		 * piano: keep the built-in DTB alive.
++		 *
++		 * __dtb_start lives in .dtb.init.rodata, i.e. inside the __init
++		 * region.  initial_boot_params still points there, so freeing (and
++		 * poisoning) those pages turns the blob into 0x6b and the kernel
++		 * dies later during boot.  Free everything except the DTB pages.
++		 */
++		extern char __dtb_start[], __dtb_end[];
++		void *lm_dtb_begin = lm_alias(__dtb_start);
++		void *lm_dtb_end = lm_alias(__dtb_end);
++
++		if (lm_dtb_begin > lm_init_begin && lm_dtb_begin < lm_init_end) {
++			unsigned long ds = (unsigned long)lm_dtb_begin & PAGE_MASK;
++			unsigned long de = PAGE_ALIGN((unsigned long)lm_dtb_end);
++
++			if (ds > (unsigned long)lm_init_begin)
++				free_reserved_area(lm_init_begin, (void *)ds,
++						   POISON_FREE_INITMEM, "unused kernel");
++			if ((unsigned long)lm_init_end > de)
++				free_reserved_area((void *)de, lm_init_end,
++						   POISON_FREE_INITMEM, "unused kernel");
++			pr_info("piano: kept built-in DTB pages 0x%lx-0x%lx\n", ds, de);
++			goto unmap;
++		}
++	}
++#endif
+ 	free_reserved_area(lm_init_begin, lm_init_end,
+ 			   POISON_FREE_INITMEM, "unused kernel");
++#ifdef CONFIG_BUILTIN_DTB
++unmap:
++#endif
+ 	/*
+ 	 * Unmap the __init region but leave the VM area in place. This
+ 	 * prevents the region from being reused for kernel modules, which
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -254,7 +254,6 @@
+ 
+ config BT_HCIUART_QCA
+ 	bool "Qualcomm Atheros protocol support"
+-	depends on BT_HCIUART
+ 	depends on BT_HCIUART_SERDEV
+ 	select BT_HCIUART_H4
+ 	select BT_QCA
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -705,8 +705,13 @@
+ 	}
+ 
+ 	bda = (struct hci_rp_read_bd_addr *)skb->data;
+-	if (!bacmp(&bda->bdaddr, &config->bdaddr))
+-		hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
++	/*
++	 * piano: do NOT force HCI_QUIRK_USE_BDADDR_PROPERTY here.
++	 * The firmware reports a valid address, but this quirk makes
++	 * hci_core expect local-bd-address in DT (absent on this
++	 * board), so the device is marked HCI_UNCONFIGURED and
++	 * hciconfig up fails with EOPNOTSUPP (95).
++	 */
+ 
+ 	kfree_skb(skb);
+ 
+@@ -828,9 +833,10 @@
+ 				 "qca/hmtbtfw%02x.tlv", rom_ver);
+ 			break;
+ 		case QCA_WCN7860:
++			/* WCN7860 是 Brahma 家族，用 brh* 固件（vendor 也这么用） */
+ 			config.type = ELF_TYPE_PATCH;
+ 			snprintf(config.fwname, sizeof(config.fwname),
+-				 "qca/gngbtfw%02x.mbn", rom_ver);
++				 "qca/brhbtfw%02x.mbn", rom_ver);
+ 			break;
+ 		default:
+ 			snprintf(config.fwname, sizeof(config.fwname),
+@@ -928,7 +934,7 @@
+ 			break;
+ 		case QCA_WCN7860:
+ 			qca_get_nvm_name_by_board(config.fwname, sizeof(config.fwname),
+-				 "gngbtnv", soc_type, ver, rom_ver, boardid);
++				 "brhbtnv", soc_type, ver, rom_ver, boardid);
+ 			break;
+ 		default:
+ 			snprintf(config.fwname, sizeof(config.fwname),
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2277,8 +2277,7 @@
+ 		{ "vddrfa1p9", 302000 },
+ 	},
+ 	.num_vregs = 6,
+-	.capabilities = QCA_CAP_WIDEBAND_SPEECH | QCA_CAP_VALID_LE_STATES |
+-			QCA_CAP_HFP_HW_OFFLOAD,
++	.capabilities = QCA_CAP_WIDEBAND_SPEECH | QCA_CAP_VALID_LE_STATES, /* HFP offload disabled: SCO over HCI */
+ };
+ 
+ static void qca_power_off(struct hci_uart *hu)
+--- a/drivers/gpu/drm/msm/msm_gem_shrinker.c
++++ b/drivers/gpu/drm/msm/msm_gem_shrinker.c
+@@ -28,12 +28,17 @@
+ 	return enable_eviction && get_nr_swap_pages() > 0;
+ }
+ 
++/*
++ * Only kswapd waits for active BOs to become idle.  Direct reclaim runs in the
++ * allocating task, which may be the compositor or a task submitting GPU work
++ * and holding the locks of the BOs it submits, so waiting there for the GPU
++ * stalls that task, and everything waiting on it, for the length of the scan.
++ */
+ static bool can_block(struct shrink_control *sc)
+ {
+ 	if (!eviction_can_block)
+ 		return false;
+-	return (sc->gfp_mask & __GFP_DIRECT_RECLAIM) ||
+-	       (current_is_kswapd() && (sc->gfp_mask & __GFP_KSWAPD_RECLAIM));
++	return current_is_kswapd() && (sc->gfp_mask & __GFP_KSWAPD_RECLAIM);
+ }
+ 
+ static unsigned long
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -850,13 +850,46 @@
+ 	retire_submits(gpu);
+ }
+ 
+-/* call from irq handler to schedule work to retire bo's */
++/*
++ * Signal the hw_fence of each submit the GPU has completed, in ring order.
++ *
++ * This must not depend on retire_submits(), which takes the reservation lock
++ * of each BO of a submit: dma_fence_wait() may be called with a reservation
++ * lock held (by the shrinker, for example), and that waiter would then block
++ * the signalling of the fence it waits for.
++ */
++static void signal_completed_submits(struct msm_ringbuffer *ring)
++{
++	struct msm_gem_submit *submit;
++	unsigned long flags;
++
++	spin_lock_irqsave(&ring->submit_lock, flags);
++	list_for_each_entry(submit, &ring->submits, node) {
++		/*
++		 * Submits on a ring complete in order, so stop at the first
++		 * one that is not complete.  dma_fence_is_signaled() signals
++		 * the fence when msm_fence_signaled() reports it complete.
++		 */
++		if (!dma_fence_is_signaled(submit->hw_fence))
++			break;
++	}
++	spin_unlock_irqrestore(&ring->submit_lock, flags);
++}
++
++/*
++ * call from irq handler to signal completed fences, and schedule work to
++ * retire bo's
++ */
+ void msm_gpu_retire(struct msm_gpu *gpu)
+ {
+ 	int i;
+ 
+-	for (i = 0; i < gpu->nr_rings; i++)
+-		msm_update_fence(gpu->rb[i]->fctx, gpu->rb[i]->memptrs->fence);
++	for (i = 0; i < gpu->nr_rings; i++) {
++		struct msm_ringbuffer *ring = gpu->rb[i];
++
++		msm_update_fence(ring->fctx, ring->memptrs->fence);
++		signal_completed_submits(ring);
++	}
+ 
+ 	kthread_queue_work(gpu->worker, &gpu->retire_work);
+ }
+--- a/drivers/power/supply/sc8547a.c
++++ b/drivers/power/supply/sc8547a.c
+@@ -4113,4 +4113,5 @@
+ 
+ MODULE_FIRMWARE("oneplus/erhai/ufcs-auth.bin");
+ MODULE_DESCRIPTION("Southchip SC8547A charge pump / VOOC PHY driver");
++MODULE_IMPORT_NS("IIO_CONSUMER");
+ MODULE_LICENSE("GPL");
+--- a/drivers/video/backlight/ktz8866.c
++++ b/drivers/video/backlight/ktz8866.c
+@@ -651,6 +651,27 @@
+ 	return backlight_update_status(ktz->backlight);
+ }
+ 
++static int ktz8866_resume(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct ktz8866 *ktz = i2c_get_clientdata(client);
++	int ret;
++
++	/*
++	 * piano: the chip loses its registers across s2idle.  The backlight
++	 * core restores props.brightness for us, but only if the chip is
++	 * powered up again first - otherwise the I2C writes go nowhere and
++	 * the panel stays dark.
++	 */
++	ret = ktz8868_power_up(ktz);
++	if (ret)
++		return ret;
++
++	return ktz8866_set_brightness(ktz, ktz->backlight->props.brightness);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ktz8866_pm_ops, NULL, ktz8866_resume);
++
+ static void ktz8866_remove(struct i2c_client *client)
+ {
+ 	struct ktz8866 *ktz = i2c_get_clientdata(client);
+@@ -681,6 +702,7 @@
+ 	.driver = {
+ 		.name = "ktz8866",
+ 		.of_match_table = ktz8866_match_table,
++		.pm = pm_sleep_ptr(&ktz8866_pm_ops),
+ 	},
+ 	.probe = ktz8866_probe,
+ 	.remove = ktz8866_remove,
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -457,15 +457,21 @@
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE &&
+ 		    prtd->state == Q6APM_STREAM_PREPARED) {
++			dev_info(component->dev, "PCMDBG capture START: push_pull=%d periods=%d\n",
++				 q6apm_is_graph_in_push_pull_mode(prtd->graph), runtime->periods);
+ 			ret = q6apm_graph_start(prtd->graph);
+-			if (ret)
++			if (ret) {
++				dev_err(component->dev, "PCMDBG capture graph_start FAILED %d\n", ret);
+ 				return ret;
++			}
+ 
+ 			if (!q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+ 				for (i = 0; i < runtime->periods; i++) {
+ 					ret = q6apm_read(prtd->graph);
+-					if (ret < 0)
++					if (ret < 0) {
++						dev_err(component->dev, "PCMDBG capture read FAILED %d (period %d)\n", ret, i);
+ 						return ret;
++					}
+ 				}
+ 			}
+ 			prtd->state = Q6APM_STREAM_RUNNING;
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -219,6 +219,8 @@
+ {
+ 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
+ 	int ret = 0;
++	dev_info(dai->dev, "PCMDBG BE trigger id=%d cmd=%d stream=%d graph=%px\n",
++		 dai->id, cmd, substream->stream, dai_data->graph[dai->id]);
+ 
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+@@ -242,6 +244,7 @@
+ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+ {
+ 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
++	dev_info(dai->dev, "PCMDBG BE prepare id=%d stream=%d\n", dai->id, substream->stream);
+ 	struct audioreach_module_config *cfg = &dai_data->module_config[dai->id];
+ 	struct q6apm_graph *graph;
+ 	int graph_id = dai->id;
