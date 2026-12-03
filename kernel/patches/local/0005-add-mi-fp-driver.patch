@@ -3,7 +3,7 @@ new file mode 100644
 index 000000000..1111111
 --- /dev/null
 +++ b/drivers/misc/mi_fp.c
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,321 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Xiaomi fingerprint glue for the Pad 8 Pro (piano).
@@ -37,6 +37,7 @@ index 000000000..1111111
 +#include <linux/interrupt.h>
 +#include <linux/workqueue.h>
 +#include <linux/pm_wakeup.h>
++#include <linux/delay.h>
 +#include <linux/slab.h>
 +
 +#define MI_FP_NAME	"mi_fp"
@@ -155,11 +156,9 @@ index 000000000..1111111
 +		goto out;
 +	}
 +
-+	ret = gpiod_request(desc, label);
-+	if (ret && ret != -EBUSY) {
-+		dev_info(dev, "%s: request failed %d\n", prop, ret);
-+		desc = NULL;
-+	}
++	/* 7.4 起 gpiod_request() 不再对模块公开：描述符直接从 gpio 设备取出，
++	 * 这里不做 claim，只用于输入方向与中断映射。 */
++	(void)label;
 +
 +out:
 +	of_node_put(args.np);
