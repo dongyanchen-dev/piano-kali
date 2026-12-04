@@ -1,0 +1,64 @@
+--- /dev/null
++++ b/drivers/misc/fp_ta_probe.c
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * fp_ta_probe - ask the Qualcomm TEE which fingerprint trusted apps it knows.
++ *
++ * The fingerprint data path on this board runs inside QSEE (the Goodix
++ * trusted application); the Linux driver only owns power, reset and the
++ * interrupt.  Before investing in a userspace client it is worth checking
++ * whether the TEE will even hand out an app id for the TA shipped in
++ * /firmware/image, so this module just asks.
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++
++static const char *const fp_ta_names[] = {
++	"fpapp",
++	"fingerpr_ann",
++	"fingerprint",
++	"gfp",
++	"gfapp",
++	"fp_ta",
++	"goodix",
++	"fingerpr",
++};
++
++static int __init fp_ta_probe_init(void)
++{
++	u32 id;
++	int i, ret;
++
++	pr_info("fp_ta_probe: asking the TEE about %zu candidate names\n",
++		ARRAY_SIZE(fp_ta_names));
++
++	for (i = 0; i < ARRAY_SIZE(fp_ta_names); i++) {
++		id = 0;
++		ret = qcom_scm_qseecom_app_get_id(fp_ta_names[i], &id);
++		pr_info("fp_ta_probe: %-14s ret=%d app_id=%u\n",
++			fp_ta_names[i], ret, id);
++	}
++
++	pr_info("fp_ta_probe: done\n");
++	return 0;
++}
++
++static void __exit fp_ta_probe_exit(void)
++{
++}
++
++module_init(fp_ta_probe_init);
++module_exit(fp_ta_probe_exit);
++
++MODULE_DESCRIPTION("Probe Qualcomm TEE for fingerprint trusted app IDs");
++MODULE_LICENSE("GPL");
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,3 +72,4 @@
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
++obj-$(CONFIG_MI_FP)		+= fp_ta_probe.o
