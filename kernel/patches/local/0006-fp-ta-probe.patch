@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/drivers/misc/fp_ta_probe.c
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,56 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * fp_ta_probe - ask the Qualcomm TEE which fingerprint trusted apps it knows.
@@ -17,14 +17,16 @@
 +#include <linux/firmware/qcom/qcom_scm.h>
 +
 +static const char *const fp_ta_names[] = {
-+	"fpapp",
 +	"fingerpr_ann",
++	"fingerpr_da",
++	"fingerpr_hao",
++	"fingerpr_mi",
++	"fingerpr_xuan",
++	"fpapp",
 +	"fingerprint",
-+	"gfp",
-+	"gfapp",
-+	"fp_ta",
 +	"goodix",
-+	"fingerpr",
++	"gfp",
++	"fp_ta",
 +};
 +
 +static int __init fp_ta_probe_init(void)
