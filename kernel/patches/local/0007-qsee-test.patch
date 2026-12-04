@@ -1,0 +1,65 @@
+--- /dev/null
++++ b/drivers/misc/qsee_test.c
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * qsee_test - control probe: ask the Qualcomm TEE for apps that are
++ * guaranteed to exist (KeyMaster / CryptoManager / GPU).  If these also
++ * return -2, then qcom_scm_qseecom_app_get_id is not the right door
++ * on this firmware and the fingerprint results are meaningless.
++ * If they return 0 while the fingerprint TAs return -2, the fingerprint
++ * data path really is sealed inside the TEE.
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++
++static const char *const known_ta[] = {
++	"km",
++	"cm",
++	"keymaster",
++	"cryptfshw",
++	"tz",
++	"gpu",
++	"cm_lib",
++	"km_lib",
++	"sailfish",
++	"qseecom",
++};
++
++static int __init qsee_test_init(void)
++{
++	int i;
++	u32 app_id;
++	int ret;
++
++	pr_info("qsee_test: probing %zu known TEE apps\n",
++		ARRAY_SIZE(known_ta));
++	for (i = 0; i < ARRAY_SIZE(known_ta); i++) {
++		app_id = 0;
++		ret = qcom_scm_qseecom_app_get_id(known_ta[i], &app_id);
++		pr_info("qsee_test: %-12s ret=%d app_id=%u\n",
++			known_ta[i], ret, app_id);
++	}
++	pr_info("qsee_test: done\n");
++	return 0;
++}
++
++static void __exit qsee_test_exit(void)
++{
++	pr_info("qsee_test: exit\n");
++}
++
++module_init(qsee_test_init);
++module_exit(qsee_test_exit);
++MODULE_DESCRIPTION("QSEE control probe (known TEE apps)");
++MODULE_LICENSE("GPL");
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,4 +72,5 @@
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
+ obj-$(CONFIG_MI_FP)		+= fp_ta_probe.o
++obj-$(CONFIG_MI_FP)		+= qsee_test.o
