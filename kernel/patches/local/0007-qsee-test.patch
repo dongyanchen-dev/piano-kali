@@ -57,10 +57,6 @@
 +MODULE_LICENSE("GPL");
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
-@@ -72,5 +72,6 @@
- obj-$(CONFIG_MISC_RP1)		+= rp1/
- obj-$(CONFIG_INTEL_SSEI)	+= issei/
- obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
- obj-$(CONFIG_MI_FP)		+= mi_fp.o
+@@ -76,1 +76,2 @@
  obj-$(CONFIG_MI_FP)		+= fp_ta_probe.o
 +obj-$(CONFIG_MI_FP)		+= qsee_test.o
