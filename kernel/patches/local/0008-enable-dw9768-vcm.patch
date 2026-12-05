@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Minis Agent <agent@minis.local>
+Date: Sat, 5 Dec 2026 16:50:00 +0800
+Subject: [PATCH] arm64: enable DW9768 VCM driver (GT9764 focus motor)
+
+The GT9764 focus motor (giantec,gt9764) is present on the device tree
+(i2c-bus@1/vcm@c on cci@ac7b000) but the dw9768 driver was never
+enabled, so autofocus was dead and photos came out blurry.
+
+The upstream dw9768.c already handles GT9764 natively (is_gt9764
+compatible check), so only the config is missing.
+
+ drivers/misc is not involved; this is a defconfig-only change.
+
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -969,6 +969,7 @@
+ CONFIG_VIDEO_IMX412=m
+ CONFIG_VIDEO_OV5640=m
+ CONFIG_VIDEO_OV5645=m
+ CONFIG_VIDEO_S5KJN1=m
++CONFIG_VIDEO_DW9768=m
+ CONFIG_AUXDISPLAY=y
+ CONFIG_SEG_LED_GPIO=m
+
+-- 
+2.39.0
+
