@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/drivers/misc/fp_ta_probe.c
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * fp_ta_probe - ask the Qualcomm TEE which fingerprint trusted apps it knows.
