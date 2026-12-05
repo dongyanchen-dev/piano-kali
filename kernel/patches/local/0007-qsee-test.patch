@@ -1,61 +1,46 @@
-diff --git a/drivers/misc/qsee_test.c b/drivers/misc/qsee_test.c
-new file mode 100644
-index 000000000..1111111
---- /dev/null
-+++ b/drivers/misc/qsee_test.c
-@@ -0,0 +1,49 @@
-+MODULE_LICENSE("GPL");
-+MODULE_DESCRIPTION("QSEE control probe (known TEE apps)");
-+#include <linux/module.h>
-+#include <linux/init.h>
-+#include <linux/kernel.h>
-+#include <linux/firmware/qcom/qcom_scm.h>
-+
-+struct known_ta {
-+	const char *name;
-+	int app_id;
-+};
-+
-+static struct known_ta known_ta[] = {
-+	{ "km", 0 },
-+	{ "cm", 0 },
-+	{ "keymaster", 0 },
-+	{ "fingerpr_ann", 0 },
-+	{ "fingerpr_da", 0 },
-+	{ "fingerpr_hao", 0 },
-+	{ "fingerpr_mi", 0 },
-+	{ "fingerpr_xuan", 0 },
-+	{ "fpapp", 0 },
-+	{ "fingerprint", 0 },
-+	{ "goodix", 0 },
-+	{ "gfp", 0 },
-+	{ "fp_ta", 0 },
-+};
-+
-+static int __init qsee_test_init(void)
-+{
-+	int i;
-+	int ret;
-+
-+	for (i = 0; i < ARRAY_SIZE(known_ta); i++) {
-+		ret = qcom_scm_qseecom_app_get_id(known_ta[i].name,
-+						   &known_ta[i].app_id);
-+		pr_info("qsee_test: %-12s ret=%d app_id=%d\n",
-+			known_ta[i].name, ret, known_ta[i].app_id);
-+	}
-+	return 0;
-+}
-+
-+static void __exit qsee_test_exit(void)
-+{
-+	pr_info("qsee_test: exit\n");
-+}
-+
-+module_init(qsee_test_init);
-+module_exit(qsee_test_exit);
 diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
 @@ -76,1 +76,2 @@
  obj-$(CONFIG_MI_FP)		+= fp_ta_probe.o
-+obj-$(CONFIG_MI_FP)		+= qsee_test.o
++qsee_test-y				+= qsee_test.o
+diff --git a/drivers/misc/qsee_test.c b/drivers/misc/qsee_test.c
+new file mode 100644
+index 0000000..6bd4549
+--- /dev/null
++++ b/drivers/misc/qsee_test.c
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++
++#define TA_KM "keymaster"
++#define TA_CM "cm"
++
++static int __init qsee_test_init(void)
++{
++	int ret;
++	u32 app_id;
++
++	app_id = 0;
++	ret = qcom_scm_qseecom_app_get_id(TA_KM, &app_id);
++	pr_info("qsee_test: %s ret=%d app_id=%u\n", TA_KM, ret, app_id);
++
++	app_id = 0;
++	ret = qcom_scm_qseecom_app_get_id(TA_CM, &app_id);
++	pr_info("qsee_test: %s ret=%d app_id=%u\n", TA_CM, ret, app_id);
++
++	return 0;
++}
++
++static void __exit qsee_test_exit(void)
++{
++}
++
++module_init(qsee_test_init);
++module_exit(qsee_test_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("QSEE control probe (known TEE apps)");
++MODULE_SOFTDEP("prevent: qcom_scm");
