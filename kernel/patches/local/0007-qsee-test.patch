@@ -1,6 +1,8 @@
+diff --git a/drivers/misc/qsee_test.c b/drivers/misc/qsee_test.c
+new file mode 100644
 --- /dev/null
 +++ b/drivers/misc/qsee_test.c
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,47 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * qsee_test - control probe: ask the Qualcomm TEE for apps that are
@@ -10,7 +12,6 @@
 + * If they return 0 while the fingerprint TAs return -2, the fingerprint
 + * data path really is sealed inside the TEE.
 + */
-+
 +#include <linux/module.h>
 +#include <linux/kernel.h>
 +#include <linux/firmware/qcom/qcom_scm.h>
@@ -34,15 +35,12 @@
 +	u32 app_id;
 +	int ret;
 +
-+	pr_info("qsee_test: probing %zu known TEE apps\n",
-+		ARRAY_SIZE(known_ta));
-+	for (i = 0; i < ARRAY_SIZE(known_ta); i++) {
++	for (i = 0; i < 10; i++) {
 +		app_id = 0;
 +		ret = qcom_scm_qseecom_app_get_id(known_ta[i], &app_id);
-+		pr_info("qsee_test: %-12s ret=%d app_id=%u\n",
++		pr_info("qsee_test: %s ret=%d app_id=%u\n",
 +			known_ta[i], ret, app_id);
 +	}
-+	pr_info("qsee_test: done\n");
 +	return 0;
 +}
 +
@@ -55,6 +53,7 @@
 +module_exit(qsee_test_exit);
 +MODULE_DESCRIPTION("QSEE control probe (known TEE apps)");
 +MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
 @@ -76,1 +76,2 @@
