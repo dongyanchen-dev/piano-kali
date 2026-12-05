@@ -17,6 +17,7 @@
 +#include <linux/firmware/qcom/qcom_scm.h>
 +
 +static const char *const fp_ta_names[] = {
++'	"xiaomi_P81_GF3656ZSCB_qsee5_sm8750_64bit_aidl_2025",
 +	"fingerpr_ann",
 +	"fingerpr_da",
 +	"fingerpr_hao",
