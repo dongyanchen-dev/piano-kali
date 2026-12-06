@@ -1,0 +1,102 @@
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2127,43 +2127,77 @@
+ {
+ 	unsigned long name_buf_size = QSEECOM_MAX_APP_NAME_SIZE;
+ 	unsigned long app_name_len = strlen(app_name);
++	static const u32 owners[] = { QSEECOM_TZ_OWNER_QSEE_OS, QSEECOM_TZ_OWNER_TZ_APPS, QSEECOM_TZ_OWNER_SIP };
+ 	struct qcom_scm_desc desc = {};
+ 	struct qcom_scm_qseecom_resp res = {};
+ 	int status;
++	int ret = -ENOENT;
++	int mi, oi;
+ 
+ 	if (app_name_len >= name_buf_size)
+ 		return -EINVAL;
+ 
+-	char *name_buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool,
+-							     name_buf_size,
+-							     GFP_KERNEL);
+-	if (!name_buf)
+-		return -ENOMEM;
++	/*
++	 * Sweep: try the name buffer from the tzmem pool and from plain
++	 * dma_alloc_coherent memory (in case the QSEE on this board can
++	 * not read tzmem pool memory that was not registered through a
++	 * SHM bridge), combined with each of the three owner values.
++	 * The first combination that returns a real app id wins.
++	 */
++	for (mi = 0; mi < 2 && ret != 0; mi++) {
++		void *name_buf;
++		dma_addr_t dma_handle = 0;
+ 
+-	memcpy(name_buf, app_name, app_name_len);
++		if (mi == 0) {
++			name_buf = qcom_tzmem_alloc(__scm->mempool,
++						    name_buf_size,
++						    GFP_KERNEL);
++			if (!name_buf)
++				continue;
++			desc.args[0] = qcom_tzmem_to_phys(name_buf);
++		} else {
++			name_buf = dma_alloc_coherent(__scm->dev,
++						     name_buf_size,
++						     &dma_handle,
++						     GFP_KERNEL);
++			if (!name_buf)
++				continue;
++			desc.args[0] = dma_handle;
++		}
+ 
+-	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+-	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+-	desc.cmd = QSEECOM_TZ_CMD_APP_LOOKUP;
+-	desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL);
+-	desc.args[0] = qcom_tzmem_to_phys(name_buf);
+-	desc.args[1] = app_name_len;
++		memcpy(name_buf, app_name, app_name_len);
+ 
+-	status = qcom_scm_qseecom_call(&desc, &res);
++		for (oi = 0; oi < 3 && ret != 0; oi++) {
++			desc.owner = owners[oi];
++			desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++			desc.cmd = QSEECOM_TZ_CMD_APP_LOOKUP;
++			desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL);
++			desc.args[1] = app_name_len;
+ 
+-	if (status)
+-		return status;
++			memset(&res, 0, sizeof(res));
++			status = qcom_scm_qseecom_call(&desc, &res);
+ 
+-	if (res.result == QSEECOM_RESULT_FAILURE)
+-		return -ENOENT;
++			pr_info("qseecom: lookup owner=%u status=%d result=0x%llx type=0x%llx data=0x%llx\n",
++				owners[oi], status, res.result, res.resp_type, res.data);
+ 
+-	if (res.result != QSEECOM_RESULT_SUCCESS)
+-		return -EINVAL;
++			if (!status && res.result != QSEECOM_RESULT_FAILURE &&
++			    res.result != QSEECOM_RESULT_INCOMPLETE &&
++			    res.result != QSEECOM_RESULT_BLOCKED_ON_LISTENER &&
++			    res.resp_type == QSEECOM_SCM_RES_APP_ID) {
++				*app_id = res.data;
++				ret = 0;
++			}
++		}
+ 
+-	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
+-		return -EINVAL;
++		if (mi == 0)
++			qcom_tzmem_free(name_buf);
++		else
++			dma_free_coherent(__scm->dev, name_buf_size, name_buf, dma_handle);
++	}
+ 
+-	*app_id = res.data;
++	if (ret)
++		return ret;
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
