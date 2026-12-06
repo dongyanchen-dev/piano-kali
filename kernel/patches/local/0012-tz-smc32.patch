@@ -1,0 +1,21 @@
+--- a/drivers/firmware/qcom/qcom_scm-smc.c
++++ b/drivers/firmware/qcom/qcom_scm-smc.c
+@@ -166,6 +166,18 @@
+ 	u32 smccc_call_type = atomic ? ARM_SMCCC_FAST_CALL : ARM_SMCCC_STD_CALL;
+ 	u32 qcom_smccc_convention = (qcom_convention == SMC_CONVENTION_ARM_32) ?
+ 				    ARM_SMCCC_SMC_32 : ARM_SMCCC_SMC_64;
++
++	/*
++	 * The TZ app manager (QSEE_OS owner) matches the call against the
++	 * raw TZ syscall ID layout (TZ_SYSCALL_CREATE_SMC_ID): owner in
++	 * bits 29:24, service in bits 15:8, command in bits 7:0, with the
++	 * SMCCC call-convention bits 31:30 clear.  Building the call value
++	 * with the SMC_64 convention bit set (0x40000000) makes the TZ
++	 * app lookup fail with QSEECOM_RESULT_FAILURE on sm8750, so force
++	 * SMC_32 for that owner and keep the raw-ID encoding.
++	 */
++	if (desc->owner == 50) /* TZ_OWNER_QSEE_OS */
++		qcom_smccc_convention = ARM_SMCCC_SMC_32;
+ 	struct arm_smccc_res smc_res;
+ 	struct arm_smccc_args smc = {0};
+ 
