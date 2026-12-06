@@ -1,6 +1,5 @@
-diff --git a/drivers/power/supply/xiaomi_mca.c b/drivers/power/supply/xiaomi_mca.c
---- a/drivers/power/supply/xiaomi_mca.c
-+++ b/drivers/power/supply/xiaomi_mca.c
+--- xiaomi_mca_base.c
++++ xiaomi_mca.c
 @@ -4707,6 +4707,15 @@
  		 * own reading. The gauges trim an exceeded row immediately;
  		 * a row change does not arm a delayed software OCP trip.
@@ -12,7 +11,7 @@ diff --git a/drivers/power/supply/xiaomi_mca.c b/drivers/power/supply/xiaomi_mca
 +		 * Skip the parallel clamp until the stage reaches its final
 +		 * profile row, then hand the budget over to parallel sharing.
 +		 */
-+		if (mca->cp_stage + 1 >= mca->profile_counts[mca->cp_profile] ||
++		if (mca->cp_stage + 1 >= xiaomi_mca_profile_counts[mca->cp_profile] ||
 +		    mca->cp_parallel_done)
  		target = min(target, (ibat_max - (mca->cp_input_suspended ? 0 :
  						 (int)mca->fcc_set_ma)) / 2);
