@@ -1,7 +1,7 @@
 name: kernel
 # Build the piano kernel from "everything we have", in one shot:
 #
-#   1. upstream linux v7.4-rc3                (latest mainline)
+#   1. upstream linux v7.4-rc4                (latest mainline)
 #   2. linux-sm8750-piano piano patches       (panel, touch, charge, audio, sensors,
 #                                              DSP, DTS, and the piano framebuffer votes)
 #   3. the reference project's config fragments merged in order (merge_config.sh)
@@ -20,7 +20,7 @@ on:
     inputs:
       kver:
         description: upstream tag the piano patches are rebased onto
-        default: v7.4-rc3
+        default: v7.4-rc4
         required: true
       piano_ref:
         description: piano patch source (tag/branch/commit of linux-sm8750-piano)
@@ -40,7 +40,7 @@ permissions:
   contents: write
 
 env:
-  KVER: ${{ github.event.inputs.kver || 'v7.4-rc3' }}
+  KVER: ${{ github.event.inputs.kver || 'v7.4-rc4' }}
   PIANO_SRC: https://github.com/yzddmr6/linux-sm8750-piano.git
   PIANO_REF: ${{ github.event.inputs.piano_ref || '1c21cb9895d69c1c5e83ceae68952fedf522644a' }}
   # The commit the piano branch is based on: everything after it is "our" patch set.
