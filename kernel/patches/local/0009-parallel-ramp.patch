@@ -1,0 +1,19 @@
+diff --git a/drivers/power/supply/xiaomi_mca.c b/drivers/power/supply/xiaomi_mca.c
+--- a/drivers/power/supply/xiaomi_mca.c
++++ b/drivers/power/supply/xiaomi_mca.c
+@@ -4707,6 +4707,15 @@
+ 		 * own reading. The gauges trim an exceeded row immediately;
+ 		 * a row change does not arm a delayed software OCP trip.
+ 		 */
++		/* Piano: while the stage is still ramping its voltage, the
++		 * parallel buck share must not squeeze the ramp budget away
++		 * -- target would sit below the live bus current, direction
++		 * would go to 0 and the ramp would stall around 9.6 V.
++		 * Skip the parallel clamp until the stage reaches its final
++		 * profile row, then hand the budget over to parallel sharing.
++		 */
++		if (mca->cp_stage + 1 >= mca->profile_counts[mca->cp_profile] ||
++		    mca->cp_parallel_done)
+ 		target = min(target, (ibat_max - (mca->cp_input_suspended ? 0 :
+ 						 (int)mca->fcc_set_ma)) / 2);
+ 
