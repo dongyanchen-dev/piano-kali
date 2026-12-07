@@ -32,7 +32,7 @@
 +CONFIG_SMCINVOKE=m
 --- a/drivers/firmware/qcom/smcinvoke.c
 +++ b/drivers/firmware/qcom/smcinvoke.c
-@@ -0,0 +1,879 @@
+@@ -0,0 +1,876 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
@@ -385,7 +385,7 @@
 +				 const union smcinvoke_arg *args_buf,
 +				 u32 tzhandle, u8 *buf, size_t buf_size)
 +{
-+	int i = 0, ret = -EINVAL;
++	int i = 0;
 +	size_t offset;
 +	union smcinvoke_tz_args *tz_args;
 +	const struct smcinvoke_msg_hdr msg_hdr = {
@@ -746,16 +746,13 @@
 +					 struct smcinvoke_shm *out_shm,
 +					 u32 tzhandle)
 +{
-+	struct smcinvoke_cmd_req req = {
-+		.op = OBJECT_OP_RELEASE,
-+		.counts = 0,
-+	};
++	s32 result;
 +
-+	/* reason the object is being released */
++	/* OBJECT_OP_RELEASE (0xFFFF) against the dying tz handle */
 +	*(struct smcinvoke_msg_hdr *)in_shm->vaddr = (struct smcinvoke_msg_hdr){
 +		tzhandle, OBJECT_OP_RELEASE, 0};
 +
-+	smcinvoke_scm_call(in_shm, out_shm, &req.result, NULL);
++	smcinvoke_scm_call(in_shm, out_shm, &result, NULL);
 +}
 +
 +static int smcinvoke_release(struct inode *nodp, struct file *filp)
