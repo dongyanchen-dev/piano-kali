@@ -1,38 +1,21 @@
---- a/drivers/firmware/qcom/Makefile
-+++ b/drivers/firmware/qcom/Makefile
-@@ -11,3 +11,4 @@
- obj-$(CONFIG_QCOM_QSEECOM_UEFISECAPP) += qcom_qseecom_uefisecapp.o
- obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
- obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
-+obj-$(CONFIG_SMCINVOKE)	+= smcinvoke.o
---- a/drivers/firmware/qcom/Kconfig
-+++ b/drivers/firmware/qcom/Kconfig
-@@ -80,3 +80,15 @@
- 	  platforms.
- 
- endmenu
-+
-+config SMCINVOKE
-+	tristate "Qualcomm SMC Invoke driver (smcinvoke)"
-+	depends on QCOM_SCM
-+	help
-+	  Minimal port of the Qualcomm smcinvoke driver: /dev/smcinvoke
-+	  character device exposing the INVOKE_REQ (0xc0209801),
-+	  ACCEPT_REQ (0xc0209802) and SERVER_REQ (0xc0109803) ioctls.
-+	  INVOKE_REQ marshals the request into a page-aligned SHM
-+	  buffer and invokes the Trusted OS through
-+	  qcom_scm_qtee_invoke_smc() (SMC function ID 0x12820602,
-+	  owner = ARM_SMCCC_OWNER_TRUSTED_OS = 0x82).
---- a/arch/arm64/configs/piano-diagnostic.config
-+++ b/arch/arm64/configs/piano-diagnostic.config
-@@ -141,3 +141,4 @@
- CONFIG_QCOM_GPI_DMA=y
- CONFIG_TOUCHSCREEN_NT36532E_THP=y
- CONFIG_INPUT_UINPUT=y
-+CONFIG_SMCINVOKE=m
---- a/drivers/firmware/qcom/smcinvoke.c
+From: Minis <minis@local>
+Subject: [PATCH] 0013: smcinvoke driver (misc device, fingerprint SMC path)
+
+Minimal port: /dev/smcinvoke misc device + INVOKE(0xc0209801)/SERVER/ACCEPT
+ioctls + SMC path (qcom_scm_qtee_invoke_smc, owner=0x82,
+SMC ID 0x12820602). Trimmed: no qseecom/msm_ion/tzmem/cb server.
+
+Signed-off-by: Minis <minis@local>
+---
+ drivers/firmware/qcom/smcinvoke.c | 812 ++++++++++++++++++++++++++++++
+ 1 file changed, 812 insertions(+)
+ create mode 100644 drivers/firmware/qcom/smcinvoke.c
+
+diff --git a/drivers/firmware/qcom/smcinvoke.c b/drivers/firmware/qcom/smcinvoke.c
+new file mode 100644
+--- /dev/null
 +++ b/drivers/firmware/qcom/smcinvoke.c
-@@ -0,0 +1,876 @@
+@@ -0,0 +1,812 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
@@ -47,9 +30,7 @@
 +#define pr_fmt(fmt) "smcinvoke: %s: " fmt, __func__
 +
 +#include <linux/module.h>
-+#include <linux/mod_devicetable.h>
-+#include <linux/device.h>
-+#include <linux/platform_device.h>
++#include <linux/miscdevice.h>
 +#include <linux/slab.h>
 +#include <linux/file.h>
 +#include <linux/fs.h>
@@ -227,10 +208,11 @@
 +static DEFINE_MUTEX(g_smcinvoke_lock);
 +static struct smcinvoke_server_info *g_server_info;
 +
-+static dev_t smcinvoke_device_no;
-+static struct cdev smcinvoke_cdev;
-+static struct class *driver_class;
-+static struct device *class_dev;
++static struct miscdevice smcinvoke_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "smcinvoke",
++	.fops = &g_smcinvoke_fops,
++};
 +
 +static const struct file_operations g_smcinvoke_fops;
 +
@@ -807,100 +789,37 @@
 +};
 +
 +/* ------------------------------------------------------------------ */
-+/* Platform driver / device registration                              */
++/* Device registration (misc: no DT node needed)                      */
 +/* ------------------------------------------------------------------ */
-+
-+static int smcinvoke_probe(struct platform_device *pdev)
-+{
-+	unsigned int baseminor = 0, count = 1;
-+	int rc;
-+
-+	rc = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
-+	if (rc) {
-+		pr_err("dma_set_mask_and_coherent failed %d\n", rc);
-+		return rc;
-+	}
-+
-+	rc = alloc_chrdev_region(&smcinvoke_device_no, baseminor, count,
-+				 SMCINVOKE_DEV);
-+	if (rc < 0) {
-+		pr_err("chrdev_region failed %d for %s\n", rc, SMCINVOKE_DEV);
-+		return rc;
-+	}
-+
-+	driver_class = class_create(SMCINVOKE_DEV);
-+	if (IS_ERR(driver_class)) {
-+		rc = PTR_ERR(driver_class);
-+		pr_err("class_create failed %d\n", rc);
-+		goto exit_unreg_chrdev_region;
-+	}
-+
-+	class_dev = device_create(driver_class, NULL, smcinvoke_device_no,
-+				  NULL, SMCINVOKE_DEV);
-+	if (!class_dev) {
-+		rc = -ENOMEM;
-+		pr_err("device_create failed %d\n", rc);
-+		goto exit_destroy_class;
-+	}
-+
-+	cdev_init(&smcinvoke_cdev, &g_smcinvoke_fops);
-+	smcinvoke_cdev.owner = THIS_MODULE;
-+
-+	rc = cdev_add(&smcinvoke_cdev,
-+		      MKDEV(MAJOR(smcinvoke_device_no), 0), count);
-+	if (rc < 0) {
-+		pr_err("cdev_add failed %d for %s\n", rc, SMCINVOKE_DEV);
-+		goto exit_destroy_device;
-+	}
-+
-+	return 0;
-+
-+exit_destroy_device:
-+	device_destroy(driver_class, smcinvoke_device_no);
-+exit_destroy_class:
-+	class_destroy(driver_class);
-+exit_unreg_chrdev_region:
-+	unregister_chrdev_region(smcinvoke_device_no, count);
-+	return rc;
-+}
-+
-+static void smcinvoke_remove(struct platform_device *pdev)
-+{
-+	cdev_del(&smcinvoke_cdev);
-+	device_destroy(driver_class, smcinvoke_device_no);
-+	class_destroy(driver_class);
-+	unregister_chrdev_region(smcinvoke_device_no, 1);
-+
-+	mutex_lock(&g_smcinvoke_lock);
-+	kfree(g_server_info);
-+	g_server_info = NULL;
-+	mutex_unlock(&g_smcinvoke_lock);
-+	return;
-+}
-+
-+static const struct of_device_id smcinvoke_match[] = {
-+	{ .compatible = "qcom,smcinvoke" },
-+	{ },
-+};
-+MODULE_DEVICE_TABLE(of, smcinvoke_match);
-+
-+static struct platform_driver smcinvoke_plat_driver = {
-+	.probe	= smcinvoke_probe,
-+	.remove	= smcinvoke_remove,
-+	.driver	= {
-+		.name		= "smcinvoke",
-+		.of_match_table	= smcinvoke_match,
-+	},
-+};
 +
 +static int smcinvoke_init(void)
 +{
-+	return platform_driver_register(&smcinvoke_plat_driver);
++	int rc;
++
++	rc = dma_set_mask_and_coherent(&smcinvoke_misc.this_device,
++				     DMA_BIT_MASK(64));
++	if (rc) {
++		pr_err("dma_set_mask failed %d\n", rc);
++		return rc;
++	}
++
++	rc = misc_register(&smcinvoke_misc);
++	if (rc) {
++		pr_err("misc_register failed %d\n", rc);
++		return rc;
++	}
++
++	class_dev = &smcinvoke_misc.this_device;
++	return 0;
 +}
 +
 +static void smcinvoke_exit(void)
 +{
-+	platform_driver_unregister(&smcinvoke_plat_driver);
++	misc_deregister(&smcinvoke_misc);
++	mutex_lock(&g_smcinvoke_lock);
++	kfree(g_server_info);
++	g_server_info = NULL;
++	mutex_unlock(&g_smcinvoke_lock);
 +}
 +
 +module_init(smcinvoke_init);
