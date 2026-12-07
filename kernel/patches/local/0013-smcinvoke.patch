@@ -262,7 +262,7 @@
 +	if (padded == 0)
 +		return -EINVAL;
 +
-+	shm->vaddr = dma_alloc_coherent(class_dev ? &class_dev->dev : NULL,
++	shm->vaddr = dma_alloc_coherent(class_dev,
 +					padded, &shm->paddr, GFP_KERNEL);
 +	if (!shm->vaddr)
 +		return -ENOMEM;
@@ -276,7 +276,7 @@
 +	if (!shm || !shm->vaddr)
 +		return;
 +
-+	dma_free_coherent(class_dev ? &class_dev->dev : NULL, shm->size,
++	dma_free_coherent(class_dev, shm->size,
 +			  shm->vaddr, shm->paddr);
 +	memset(shm, 0, sizeof(*shm));
 +}
@@ -864,7 +864,7 @@
 +	return rc;
 +}
 +
-+static int smcinvoke_remove(struct platform_device *pdev)
++static void smcinvoke_remove(struct platform_device *pdev)
 +{
 +	cdev_del(&smcinvoke_cdev);
 +	device_destroy(driver_class, smcinvoke_device_no);
@@ -875,7 +875,7 @@
 +	kfree(g_server_info);
 +	g_server_info = NULL;
 +	mutex_unlock(&g_smcinvoke_lock);
-+	return 0;
++	return;
 +}
 +
 +static const struct of_device_id smcinvoke_match[] = {
