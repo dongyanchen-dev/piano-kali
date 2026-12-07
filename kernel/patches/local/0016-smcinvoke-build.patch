@@ -22,7 +22,7 @@ diff --git a/arch/arm64/configs/piano-diagnostic.config b/arch/arm64/configs/pia
 diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
 --- a/drivers/firmware/qcom/Kconfig
 +++ b/drivers/firmware/qcom/Kconfig
-@@ -100,3 +100,10 @@ config QCOM_QSEECOM_UEFISECAPP
+@@ -100,4 +100,11 @@ config QCOM_QSEECOM_UEFISECAPP
  	  This is a helper for the QSEECom UEFI Secure App driver.
  	  If unsure, say Y.
 
@@ -41,5 +41,5 @@ diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
 diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
 --- a/drivers/firmware/qcom/Makefile
 +++ b/drivers/firmware/qcom/Makefile
-@@ -5,3 +5,4 @@ obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
+@@ -5,3 +5,4 @@	+= qcom_pas_tee.o
 +obj-$(CONFIG_SMCINVOKE)	+= smcinvoke.o
