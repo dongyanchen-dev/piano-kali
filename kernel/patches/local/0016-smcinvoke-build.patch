@@ -1,0 +1,45 @@
+From: Minis <minis@local>
+Subject: [PATCH] 0016: smcinvoke build system (Makefile/Kconfig/defconfig)
+
+The regenerated 0013 patch only carried the .c file; the build system
+changes were lost. Add them back so CONFIG_SMCINVOKE=m reaches the
+build and smcinvoke.ko gets compiled.
+
+Signed-off-by: Minis <minis@local>
+---
+ arch/arm64/configs/piano-diagnostic.config | 1 +
+ drivers/firmware/qcom/Kconfig | 7 +++++++
+ drivers/firmware/qcom/Makefile | 1 +
+ 3 files changed, 9 insertions(+)
+
+diff --git a/arch/arm64/configs/piano-diagnostic.config b/arch/arm64/configs/piano-diagnostic.config
+--- a/arch/arm64/configs/piano-diagnostic.config
++++ b/arch/arm64/configs/piano-diagnostic.config
+@@ -100,3 +100,4 @@ CONFIG_QCOM_QSEECOM=y
+ CONFIG_QCOM_QSEECOM_UEFISECAPP=y
++CONFIG_SMCINVOKE=m
+
+diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
+--- a/drivers/firmware/qcom/Kconfig
++++ b/drivers/firmware/qcom/Kconfig
+@@ -100,3 +100,10 @@ config QCOM_QSEECOM_UEFISECAPP
+ 	  This is a helper for the QSEECom UEFI Secure App driver.
+ 	  If unsure, say Y.
+
++config SMCINVOKE
++	tristate "Qualcomm SMC Invoke driver (smcinvoke)"
++	depends on QCOM_SCM
++	help
++	  Minimal port of the Qualcomm smcinvoke driver: /dev/smcinvoke
++	  character device exposing the INVOKE_REQ (0xc0209801),
++	  ACCEPT_REQ (0xc0209802) and SERVER_REQ (0xc0109803) ioctls.
++	  INVOKE_REQ marshals the request into a page-aligned SHM
++	  buffer and invokes the Trusted OS through
++	  qcom_scm_qtee_invoke_smc() (SMC function ID 0x12820602,
++	  owner = ARM_SMCCC_OWNER_TRUSTED_OS = 0x82).
+
+diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
+--- a/drivers/firmware/qcom/Makefile
++++ b/drivers/firmware/qcom/Makefile
+@@ -5,3 +5,4 @@ obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
++obj-$(CONFIG_SMCINVOKE)	+= smcinvoke.o
