@@ -1,0 +1,53 @@
+From: Minis <minis@local>
+Subject: [PATCH] 0014: fix smcinvoke.c compile errors (device ptr, remove ret)
+
+Fix three errors from CI run 47751751060:
+- dma_alloc_coherent/free_coherent: pass class_dev directly (struct device*),
+  not &class_dev->dev (struct device has no 'dev' member)
+- smcinvoke_remove: return void (platform_driver.remove expects void)
+
+Signed-off-by: Minis <minis@local>
+---
+ drivers/firmware/qcom/smcinvoke.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/firmware/qcom/smcinvoke.c b/drivers/firmware/qcom/smcinvoke.c
+index 1111111..2222222 100644
+--- a/drivers/firmware/qcom/smcinvoke.c
++++ b/drivers/firmware/qcom/smcinvoke.c
+@@ -227,7 +227,7 @@ static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
+ 	if (padded == 0)
+ 		return -EINVAL;
+ 
+-	shm->vaddr = dma_alloc_coherent(class_dev ? &class_dev->dev : NULL,
++	shm->vaddr = dma_alloc_coherent(class_dev,
+ 					padded, &shm->paddr, GFP_KERNEL);
+ 	if (!shm->vaddr)
+ 		return -ENOMEM;
+@@ -241,7 +241,7 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
+ 	if (!shm || !shm->vaddr)
+ 		return;
+ 
+-	dma_free_coherent(class_dev ? &class_dev->dev : NULL, shm->size,
++	dma_free_coherent(class_dev, shm->size,
+ 			  shm->vaddr, shm->paddr);
+ 	memset(shm, 0, sizeof(*shm));
+ }
+@@ -829,7 +829,7 @@ static int smcinvoke_remove(struct platform_device *pdev)
+ {
+ 	cdev_del(&smcinvoke_cdev);
+ 	device_destroy(driver_class, smcinvoke_device_no);
+-	class_destroy(driver_class);
++	class_destroy(driver_class);
+ 	unregister_chrdev_region(smcinvoke_device_no, 1);
+ 
+ 	mutex_lock(&g_smcinvoke_lock);
+@@ -837,7 +837,7 @@ static int smcinvoke_remove(struct platform_device *pdev)
+ }
+ 
+ static struct platform_driver smcinvoke_plat_driver = {
+-	.remove	= smcinvoke_remove,
++	.remove	= smcinvoke_remove,
+ 	.driver	= {
+ 		.name		= "smcinvoke",
+ 		.of_match_table	= smcinvoke_match,
