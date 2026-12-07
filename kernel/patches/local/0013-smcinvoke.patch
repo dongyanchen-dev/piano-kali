@@ -828,7 +828,7 @@
 +		return rc;
 +	}
 +
-+	driver_class = class_create(THIS_MODULE, SMCINVOKE_DEV);
++	driver_class = class_create(SMCINVOKE_DEV);
 +	if (IS_ERR(driver_class)) {
 +		rc = PTR_ERR(driver_class);
 +		pr_err("class_create failed %d\n", rc);

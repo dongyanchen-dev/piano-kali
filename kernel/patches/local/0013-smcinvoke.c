@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2025 piano-kali port. Trimmed minimal subset of the upstream
+ * smcinvoke driver: /dev/smcinvoke char device + INVOKE/SERVER/ACCEPT
+ * ioctls + the SMC invoke path (qcom_scm_qtee_invoke_smc, owner=0x82,
+ * SMC function ID 0x12820602). Callback server/kthread, qseecom proxy,
+ * msm_ion, tzmem and memory-object management are intentionally dropped.
+ */
+
+#define pr_fmt(fmt) "smcinvoke: %s: " fmt, __func__
+
+#include <linux/module.h>
+#include <linux/mod_devicetable.h>
+#include <linux/device.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/anon_inodes.h>
+#include <linux/cdev.h>
+#include <linux/uaccess.h>
+#include <linux/delay.h>
+#include <linux/ratelimit.h>
+#include <linux/of_platform.h>
+#include <linux/dma-mapping.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+
+/* ------------------------------------------------------------------ */
+/* Minimal uapi (normally in include/uapi/linux/smcinvoke.h)          */
+/* ------------------------------------------------------------------ */
+
+#define SMCINVOKE_IOC_MAGIC			0x98
+
+/* _IOWR(0x98, 1, struct smcinvoke_cmd_req)   == 0xc0209801 */
+#define SMCINVOKE_IOCTL_INVOKE_REQ		_IOWR(0x98, 1, struct smcinvoke_cmd_req)
+/* _IOWR(0x98, 2, struct smcinvoke_accept)   == 0xc0209802 */
+#define SMCINVOKE_IOCTL_ACCEPT_REQ		_IOWR(0x98, 2, struct smcinvoke_accept)
+/* _IOWR(0x98, 3, struct smcinvoke_server)   == 0xc0109803 */
+#define SMCINVOKE_IOCTL_SERVER_REQ		_IOWR(0x98, 3, struct smcinvoke_server)
+
+#define SMCINVOKE_USERSPACE_OBJ_NULL		-1
+
+struct smcinvoke_buf {
+	__u64 addr;
+	__u64 size;
+};
+
+struct smcinvoke_obj {
+	__s64 fd;
+	__s64 cb_server_fd;
+	__s64 reserved;
+};
+
+union smcinvoke_arg {
+	struct smcinvoke_buf b;
+	struct smcinvoke_obj o;
+};
+
+struct smcinvoke_cmd_req {
+	__u32 op;
+	__u32 counts;
+	__s32 result;
+	__u32 argsize;
+	__u64 args;
+	__s64 reserved;
+};
+
+/*
+ * 32 bytes on purpose: the vendor device dispatches ACCEPT_REQ as
+ * 0xc0209802 == _IOWR(0x98, 2, 32), so the struct must stay 32 bytes
+ * (upstream's 56-byte variant would generate 0xc0389802).
+ */
+struct smcinvoke_accept {
+	__u32 has_resp;
+	__s32 result;
+	__u32 op;
+	__u32 counts;
+	__u32 argsize;
+	__u64 txn_id;
+	__u64 cbobj_id;
+};
+
+struct smcinvoke_server {
+	__u64 cb_buf_size;
+	__s64 reserved;
+};
+
+/* ------------------------------------------------------------------ */
+/* Object / counts encoding (from upstream smcinvoke_object.h)        */
+/* ------------------------------------------------------------------ */
+
+#define OBJECT_COUNTS_MAX_BI	0xF
+#define OBJECT_COUNTS_MAX_BO	0xF
+#define OBJECT_COUNTS_MAX_OI	0xF
+#define OBJECT_COUNTS_MAX_OO	0xF
+
+#define OBJECT_COUNTS_NUM_BI(k)	((size_t)(((k) >> 0) & OBJECT_COUNTS_MAX_BI))
+#define OBJECT_COUNTS_NUM_BO(k)	((size_t)(((k) >> 4) & OBJECT_COUNTS_MAX_BO))
+#define OBJECT_COUNTS_NUM_OI(k)	((size_t)(((k) >> 8) & OBJECT_COUNTS_MAX_OI))
+#define OBJECT_COUNTS_NUM_OO(k)	((size_t)(((k) >> 12) & OBJECT_COUNTS_MAX_OO))
+#define OBJECT_COUNTS_NUM_buffers(k)	\
+			(OBJECT_COUNTS_NUM_BI(k) + OBJECT_COUNTS_NUM_BO(k))
+#define OBJECT_COUNTS_NUM_objects(k)	\
+			(OBJECT_COUNTS_NUM_OI(k) + OBJECT_COUNTS_NUM_OO(k))
+
+#define OBJECT_COUNTS_INDEX_BI(k)	0
+#define OBJECT_COUNTS_INDEX_BO(k)	\
+			(OBJECT_COUNTS_INDEX_BI(k) + OBJECT_COUNTS_NUM_BI(k))
+#define OBJECT_COUNTS_INDEX_OI(k)	\
+			(OBJECT_COUNTS_INDEX_BO(k) + OBJECT_COUNTS_NUM_BO(k))
+#define OBJECT_COUNTS_INDEX_OO(k)	\
+			(OBJECT_COUNTS_INDEX_OI(k) + OBJECT_COUNTS_NUM_OI(k))
+#define OBJECT_COUNTS_TOTAL(k)		\
+			(OBJECT_COUNTS_INDEX_OO(k) + OBJECT_COUNTS_NUM_OO(k))
+
+#define OBJECT_OP_RELEASE		0xFFFF
+
+/* ------------------------------------------------------------------ */
+/* Driver constants                                                    */
+/* ------------------------------------------------------------------ */
+
+#define SMCINVOKE_DEV			"smcinvoke"
+#define SMCINVOKE_TZ_ROOT_OBJ		1
+#define SMCINVOKE_TZ_OBJ_NULL		0
+#define SMCINVOKE_ARGS_ALIGN_SIZE	(sizeof(u64))
+#define SMCINVOKE_TZ_MIN_BUF_SIZE	4096
+#define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)
+
+#define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
+#define SMCINVOKE_OBJ_TYPE_SERVER	1
+
+#define SMCINVOKE_SCM_EBUSY_WAIT_MS	30
+#define SMCINVOKE_SCM_EBUSY_MAX_RETRY	200
+
+/* SMC invoked via qcom_scm_qtee_invoke_smc():
+ *   svc   = QCOM_SCM_SVC_SMCINVOKE       (0x06)
+ *   cmd   = QCOM_SCM_SMCINVOKE_INVOKE    (0x02)
+ *   owner = ARM_SMCCC_OWNER_TRUSTED_OS   (0x82)
+ * => SMC function ID = 0x12820602
+ */
+
+/* ------------------------------------------------------------------ */
+/* Data structures                                                     */
+/* ------------------------------------------------------------------ */
+
+struct smcinvoke_file_data {
+	u32 context_type;
+	union {
+		u32 tzhandle;
+		u16 server_id;
+	};
+};
+
+struct smcinvoke_server_info {
+	u16 server_id;
+	size_t cb_buf_size;
+};
+
+/* TZ-side wire format of the inbound buffer:
+ * ---------------------------------------------------------------------------
+ * | tzhandle | op | counts | ptr|size |ptr|size...|handle|handle|...| payload |
+ * ---------------------------------------------------------------------------
+ */
+struct smcinvoke_buf_hdr {
+	u32 offset;
+	u32 size;
+};
+
+union smcinvoke_tz_args {
+	struct smcinvoke_buf_hdr b;
+	s32 handle;
+};
+
+struct smcinvoke_msg_hdr {
+	u32 tzhandle;
+	u32 op;
+	u32 counts;
+};
+
+struct smcinvoke_shm {
+	void *vaddr;
+	dma_addr_t paddr;
+	size_t size;
+};
+
+/* ------------------------------------------------------------------ */
+/* Globals                                                             */
+/* ------------------------------------------------------------------ */
+
+static DEFINE_MUTEX(g_smcinvoke_lock);
+static struct smcinvoke_server_info *g_server_info;
+
+static dev_t smcinvoke_device_no;
+static struct cdev smcinvoke_cdev;
+static struct class *driver_class;
+static struct device *class_dev;
+
+static const struct file_operations g_smcinvoke_fops;
+
+/* ------------------------------------------------------------------ */
+/* SHM allocation                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The full upstream driver allocates TZ-visible buffers through
+ * qtee_shmbridge_allocate_shm()/qtee_shmbridge_free_shm()
+ * (include/linux/qtee_shmbridge.h, CONFIG_QTEE_SHMBRIDGE).  That header
+ * is not part of the v7.4-rc4 baseline this driver is built against, so
+ * the trimmed driver falls back to dma_alloc_coherent(), which yields
+ * page-aligned, DMA-visible memory that the SMC call can address
+ * directly.  On a tree that does carry qtee_shmbridge.h, replace the two
+ * helpers below with the shmbridge calls - the buffer contract
+ * (page-aligned virt + phys, freed with the matching deallocator) is
+ * identical.
+ */
+static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
+{
+	size_t padded;
+
+	if (WARN_ON(!shm || !size))
+		return -EINVAL;
+
+	/* TZ side wants page multiples */
+	padded = PAGE_ALIGN(size);
+	if (padded == 0)
+		return -EINVAL;
+
+	shm->vaddr = dma_alloc_coherent(class_dev,
+					padded, &shm->paddr, GFP_KERNEL);
+	if (!shm->vaddr)
+		return -ENOMEM;
+
+	shm->size = padded;
+	return 0;
+}
+
+static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
+{
+	if (!shm || !shm->vaddr)
+		return;
+
+	dma_free_coherent(class_dev, shm->size,
+			  shm->vaddr, shm->paddr);
+	memset(shm, 0, sizeof(*shm));
+}
+
+/* ------------------------------------------------------------------ */
+/* SCM invocation                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * qcom_scm_qtee_invoke_smc() (drivers/firmware/qcom/qcom_scm.c) builds
+ *     desc = { svc = QCOM_SCM_SVC_SMCINVOKE (0x06),
+ *              cmd = QCOM_SCM_SMCINVOKE_INVOKE (0x02),
+ *              owner = ARM_SMCCC_OWNER_TRUSTED_OS (0x82) }
+ * and __scm_smc_call() encodes the SMC function ID as
+ *     ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL, ARM_SMCCC_SMC_64,
+ *                        0x82, SCM_SMC_FNID(0x06, 0x02)) = 0x12820602
+ * with x1 = arginfo (4 args: RW, VAL, RW, VAL) and
+ * x2..x5 = in_paddr, in_len, out_paddr, out_len.
+ */
+static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
+			       struct smcinvoke_shm *out_shm,
+			       s32 *result, u64 *response_type)
+{
+	int ret, retry;
+
+	for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
+		ret = qcom_scm_qtee_invoke_smc(in_shm->paddr, in_shm->size,
+					       out_shm->paddr, out_shm->size,
+					       (u64 *)result, response_type);
+		if (ret != -EBUSY)
+			return ret;
+
+		pr_warn_ratelimited("secure side busy, retry %d/%d\n",
+				    retry + 1, SMCINVOKE_SCM_EBUSY_MAX_RETRY);
+		msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
+	}
+
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* Object helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static int get_fd_for_obj(u32 obj_type, u32 obj, s32 *fd)
+{
+	int unused_fd = -1, ret = -EINVAL;
+	struct file *f = NULL;
+	struct smcinvoke_file_data *cxt = NULL;
+
+	cxt = kzalloc(sizeof(*cxt), GFP_KERNEL);
+	if (!cxt)
+		return -ENOMEM;
+
+	if (obj_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ) {
+		cxt->context_type = SMCINVOKE_OBJ_TYPE_TZ_OBJ;
+		cxt->tzhandle = obj;
+	} else if (obj_type == SMCINVOKE_OBJ_TYPE_SERVER) {
+		cxt->context_type = SMCINVOKE_OBJ_TYPE_SERVER;
+		cxt->server_id = obj;
+	} else {
+		goto out;
+	}
+
+	unused_fd = get_unused_fd_flags(O_RDWR);
+	if (unused_fd < 0)
+		goto out;
+
+	f = anon_inode_getfile(SMCINVOKE_DEV, &g_smcinvoke_fops, cxt, O_RDWR);
+	if (IS_ERR(f))
+		goto out;
+
+	*fd = unused_fd;
+	fd_install(*fd, f);
+	return 0;
+
+out:
+	if (unused_fd >= 0)
+		put_unused_fd(unused_fd);
+	kfree(cxt);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* Marshalling                                                         */
+/* ------------------------------------------------------------------ */
+
+static size_t compute_in_msg_size(const struct smcinvoke_cmd_req *req,
+				  const union smcinvoke_arg *args_buf)
+{
+	size_t total_size = sizeof(struct smcinvoke_msg_hdr) +
+			    OBJECT_COUNTS_TOTAL(req->counts) *
+			    sizeof(union smcinvoke_tz_args);
+	size_t i = 0;
+
+	total_size = ALIGN(total_size, SMCINVOKE_ARGS_ALIGN_SIZE);
+
+	while (i < OBJECT_COUNTS_NUM_buffers(req->counts))
+		total_size = total_size +
+			     ALIGN(args_buf[i++].b.size, SMCINVOKE_ARGS_ALIGN_SIZE);
+
+	return PAGE_ALIGN(total_size);
+}
+
+static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
+				 const union smcinvoke_arg *args_buf,
+				 u32 tzhandle, u8 *buf, size_t buf_size)
+{
+	int i = 0;
+	size_t offset;
+	union smcinvoke_tz_args *tz_args;
+	const struct smcinvoke_msg_hdr msg_hdr = {
+		tzhandle, req->op, req->counts};
+
+	offset = sizeof(struct smcinvoke_msg_hdr) +
+		 sizeof(union smcinvoke_tz_args) *
+		 OBJECT_COUNTS_TOTAL(req->counts);
+
+	if (buf_size < offset)
+		return -EINVAL;
+
+	*(struct smcinvoke_msg_hdr *)buf = msg_hdr;
+	tz_args = (union smcinvoke_tz_args *)(buf + sizeof(struct smcinvoke_msg_hdr));
+
+	if (!args_buf)
+		return 0;
+
+	/* BI: copy user payloads in, remember offset/size */
+	for (i = 0; i < OBJECT_COUNTS_NUM_BI(req->counts); i++) {
+		offset = ALIGN(offset, SMCINVOKE_ARGS_ALIGN_SIZE);
+		if (args_buf[i].b.size > buf_size - offset)
+			return -EINVAL;
+
+		tz_args[i].b.offset = offset;
+		tz_args[i].b.size = args_buf[i].b.size;
+		if (copy_from_user(buf + offset,
+				   u64_to_user_ptr(args_buf[i].b.addr),
+				   args_buf[i].b.size))
+			return -EFAULT;
+		offset += args_buf[i].b.size;
+	}
+
+	/* BO: reserve space, payload comes back from TZ */
+	for (i = OBJECT_COUNTS_INDEX_BI(req->counts);
+	     i < OBJECT_COUNTS_INDEX_BO(req->counts) +
+	     OBJECT_COUNTS_NUM_BO(req->counts); i++) {
+		offset = ALIGN(offset, SMCINVOKE_ARGS_ALIGN_SIZE);
+		if (args_buf[i].b.size > buf_size - offset)
+			return -EINVAL;
+
+		tz_args[i].b.offset = offset;
+		tz_args[i].b.size = args_buf[i].b.size;
+		offset += args_buf[i].b.size;
+	}
+
+	/* OI: tz handle of the input object */
+	for (i = OBJECT_COUNTS_INDEX_OI(req->counts);
+	     i < OBJECT_COUNTS_INDEX_OI(req->counts) +
+	     OBJECT_COUNTS_NUM_OI(req->counts); i++)
+		tz_args[i].handle = args_buf[i].o.fd;
+
+	/* OO: tz handle of the output object (TZ fills, driver wraps in fd) */
+	for (i = OBJECT_COUNTS_INDEX_OO(req->counts);
+	     i < OBJECT_COUNTS_INDEX_OO(req->counts) +
+	     OBJECT_COUNTS_NUM_OO(req->counts); i++)
+		tz_args[i].handle = args_buf[i].o.fd;
+
+	return 0;
+}
+
+static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
+				  const struct smcinvoke_cmd_req *req,
+				  union smcinvoke_arg *args_buf)
+{
+	int i = 0, ret = -EINVAL;
+	union smcinvoke_tz_args *tz_args;
+	size_t offset;
+
+	offset = sizeof(struct smcinvoke_msg_hdr) +
+		 OBJECT_COUNTS_TOTAL(req->counts) *
+		 sizeof(union smcinvoke_tz_args);
+
+	if (offset > buf_size)
+		return -EINVAL;
+
+	tz_args = (union smcinvoke_tz_args *)(buf + sizeof(struct smcinvoke_msg_hdr));
+
+	if (!args_buf)
+		return 0;
+
+	/* BO: copy payload back to user */
+	for (i = OBJECT_COUNTS_INDEX_BI(req->counts) +
+	     OBJECT_COUNTS_NUM_BI(req->counts);
+	     i < OBJECT_COUNTS_INDEX_BI(req->counts) +
+	     OBJECT_COUNTS_NUM_BI(req->counts) +
+	     OBJECT_COUNTS_NUM_BO(req->counts); i++) {
+		if (buf_size - tz_args->b.offset < tz_args->b.size ||
+		    tz_args->b.offset > buf_size)
+			return -EINVAL;
+
+		args_buf[i].b.size = tz_args->b.size;
+		if (copy_to_user(u64_to_user_ptr(args_buf[i].b.addr),
+				 buf + tz_args->b.offset, tz_args->b.size))
+			return -EFAULT;
+		tz_args++;
+	}
+
+	/* OO: wrap the tz handle TZ produced in a fresh anon-inode fd */
+	for (i = OBJECT_COUNTS_INDEX_OI(req->counts) +
+	     OBJECT_COUNTS_NUM_OI(req->counts);
+	     i < OBJECT_COUNTS_TOTAL(req->counts); i++) {
+		s32 fd = SMCINVOKE_USERSPACE_OBJ_NULL;
+
+		ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_TZ_OBJ,
+				     (u32)tz_args->handle, &fd);
+		if (ret)
+			return ret;
+
+		args_buf[i].o.fd = fd;
+		tz_args++;
+	}
+
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* ioctl implementations                                              */
+/* ------------------------------------------------------------------ */
+
+static long process_invoke_req(struct file *filp, unsigned int cmd,
+			       unsigned long arg)
+{
+	long ret = -1;
+	struct smcinvoke_cmd_req req = {0};
+	struct smcinvoke_file_data *tzobj = filp->private_data;
+	union smcinvoke_arg *args_buf = NULL;
+	struct smcinvoke_shm in_shm = {0}, out_shm = {0};
+	u8 *in_msg, *out_msg;
+	size_t inmsg_size, nr_args;
+	u64 response_type;
+	bool tz_acked = false;
+
+	if (_IOC_SIZE(cmd) != sizeof(req)) {
+		pr_err("command size for invoke req is invalid\n");
+		return -EINVAL;
+	}
+
+	if (tzobj->context_type != SMCINVOKE_OBJ_TYPE_TZ_OBJ) {
+		pr_err("invalid context_type %u\n", tzobj->context_type);
+		return -EPERM;
+	}
+
+	ret = copy_from_user(&req, (void __user *)arg, sizeof(req));
+	if (ret) {
+		pr_err("copying invoke req failed\n");
+		return -EFAULT;
+	}
+
+	if (req.argsize != sizeof(union smcinvoke_arg)) {
+		pr_err("arguments size for invoke req is invalid\n");
+		return -EINVAL;
+	}
+
+	nr_args = OBJECT_COUNTS_NUM_buffers(req.counts) +
+		  OBJECT_COUNTS_NUM_objects(req.counts);
+
+	if (nr_args) {
+		args_buf = kcalloc(nr_args, req.argsize, GFP_KERNEL);
+		if (!args_buf)
+			return -ENOMEM;
+
+		ret = copy_from_user(args_buf, u64_to_user_ptr(req.args),
+				     nr_args * req.argsize);
+		if (ret) {
+			ret = -EFAULT;
+			goto out;
+		}
+	}
+
+	inmsg_size = compute_in_msg_size(&req, args_buf);
+	ret = smcinvoke_alloc_shm(&in_shm, inmsg_size);
+	if (ret) {
+		ret = -ENOMEM;
+		pr_err("shm alloc failed for in msg in invoke req\n");
+		goto out;
+	}
+	in_msg = in_shm.vaddr;
+
+	ret = smcinvoke_alloc_shm(&out_shm, SMCINVOKE_OUT_BUF_SIZE);
+	if (ret) {
+		ret = -ENOMEM;
+		pr_err("shm alloc failed for out msg in invoke req\n");
+		goto out;
+	}
+	out_msg = out_shm.vaddr;
+
+	ret = marshal_in_invoke_req(&req, args_buf, tzobj->tzhandle,
+				    in_msg, in_shm.size);
+	if (ret) {
+		pr_err("failed to marshal in invoke req, ret :%d\n", ret);
+		goto out;
+	}
+
+	ret = smcinvoke_scm_call(&in_shm, &out_shm, &req.result,
+				 &response_type);
+	if (!ret)
+		tz_acked = true;
+
+	/* On success TZ owns responsibility to release local object refs */
+	if (!tz_acked)
+		goto out;
+
+	/* if invoke op resulted in an err, no need to marshal out */
+	if (!req.result) {
+		ret = marshal_out_invoke_req(out_msg, out_shm.size,
+					     &req, args_buf);
+		if (ret)
+			goto out;
+
+		ret = copy_to_user(u64_to_user_ptr(req.args), args_buf,
+				   nr_args * req.argsize);
+		if (ret)
+			goto out;
+	}
+
+	/* copy result of invoke op back to user */
+	ret = copy_to_user((void __user *)arg, &req, sizeof(req));
+	if (ret)
+		goto out;
+
+out:
+	if (ret)
+		pr_err("invoke returning with ret = %ld\n", ret);
+
+	smcinvoke_free_shm(&in_shm);
+	smcinvoke_free_shm(&out_shm);
+	kfree(args_buf);
+	return ret;
+}
+
+static long process_server_req(struct file *filp, unsigned int cmd,
+			       unsigned long arg)
+{
+	struct smcinvoke_server server_req = {0};
+	struct smcinvoke_server_info *server_info = NULL;
+	s32 server_fd = SMCINVOKE_USERSPACE_OBJ_NULL;
+	int ret;
+
+	if (_IOC_SIZE(cmd) != sizeof(server_req)) {
+		pr_err("invalid command size received for server request\n");
+		return -EINVAL;
+	}
+
+	ret = copy_from_user(&server_req, (void __user *)arg,
+			     sizeof(server_req));
+	if (ret) {
+		pr_err("copying server request from user failed\n");
+		return -EFAULT;
+	}
+
+	server_info = kzalloc(sizeof(*server_info), GFP_KERNEL);
+	if (!server_info)
+		return -ENOMEM;
+
+	server_info->cb_buf_size = server_req.cb_buf_size;
+
+	mutex_lock(&g_smcinvoke_lock);
+	server_info->server_id = 1;
+	g_server_info = server_info;
+	mutex_unlock(&g_smcinvoke_lock);
+
+	ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_SERVER,
+			     server_info->server_id, &server_fd);
+	if (ret) {
+		mutex_lock(&g_smcinvoke_lock);
+		if (g_server_info == server_info)
+			g_server_info = NULL;
+		mutex_unlock(&g_smcinvoke_lock);
+		kfree(server_info);
+		return ret;
+	}
+
+	/* server fd handed back as the ioctl return value */
+	return server_fd;
+}
+
+static long process_accept_req(struct file *filp, unsigned int cmd,
+			       unsigned long arg)
+{
+	struct smcinvoke_file_data *server_obj = filp->private_data;
+	struct smcinvoke_accept user_args = {0};
+
+	if (_IOC_SIZE(cmd) != sizeof(user_args)) {
+		pr_err("command size invalid for accept request\n");
+		return -EINVAL;
+	}
+
+	if (copy_from_user(&user_args, (void __user *)arg,
+			   sizeof(user_args))) {
+		pr_err("copying accept request from user failed\n");
+		return -EFAULT;
+	}
+
+	if (user_args.argsize != sizeof(union smcinvoke_arg)) {
+		pr_err("arguments size is invalid for accept thread\n");
+		return -EINVAL;
+	}
+
+	/* ACCEPT is only served on server objects */
+	if (server_obj->context_type != SMCINVOKE_OBJ_TYPE_SERVER) {
+		pr_err("invalid object type received for accept req\n");
+		return -EPERM;
+	}
+
+	/* Minimal subset: the trimmed driver has no TZ->user callback
+	 * delivery loop (no kthread listener), so a callback request
+	 * cannot be served here.  The fingerprint path only uses
+	 * INVOKE_REQ; SERVER/ACCEPT exist so the uapi surface matches
+	 * the vendor driver.
+	 */
+	return -EOPNOTSUPP;
+}
+
+static long smcinvoke_ioctl(struct file *filp, unsigned int cmd,
+			    unsigned long arg)
+{
+	long ret;
+
+	switch (cmd) {
+	case SMCINVOKE_IOCTL_INVOKE_REQ:	/* 0xc0209801 */
+		ret = process_invoke_req(filp, cmd, arg);
+		break;
+	case SMCINVOKE_IOCTL_ACCEPT_REQ:	/* 0xc0209802 */
+		ret = process_accept_req(filp, cmd, arg);
+		break;
+	case SMCINVOKE_IOCTL_SERVER_REQ:	/* 0xc0109803 */
+		ret = process_server_req(filp, cmd, arg);
+		break;
+	default:
+		ret = -ENOIOCTLCMD;
+		break;
+	}
+
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* File operations                                                     */
+/* ------------------------------------------------------------------ */
+
+static int smcinvoke_open(struct inode *nodp, struct file *filp)
+{
+	struct smcinvoke_file_data *tzcxt;
+
+	tzcxt = kzalloc(sizeof(*tzcxt), GFP_KERNEL);
+	if (!tzcxt)
+		return -ENOMEM;
+
+	tzcxt->tzhandle = SMCINVOKE_TZ_ROOT_OBJ;
+	tzcxt->context_type = SMCINVOKE_OBJ_TYPE_TZ_OBJ;
+	filp->private_data = tzcxt;
+
+	return 0;
+}
+
+static void smcinvoke_release_tz_object(struct smcinvoke_shm *in_shm,
+					 struct smcinvoke_shm *out_shm,
+					 u32 tzhandle)
+{
+	s32 result;
+
+	/* OBJECT_OP_RELEASE (0xFFFF) against the dying tz handle */
+	*(struct smcinvoke_msg_hdr *)in_shm->vaddr = (struct smcinvoke_msg_hdr){
+		tzhandle, OBJECT_OP_RELEASE, 0};
+
+	smcinvoke_scm_call(in_shm, out_shm, &result, NULL);
+}
+
+static int smcinvoke_release(struct inode *nodp, struct file *filp)
+{
+	struct smcinvoke_file_data *file_data = filp->private_data;
+	struct smcinvoke_shm in_shm = {0}, out_shm = {0};
+
+	if (!file_data)
+		return 0;
+
+	/* Root object is indestructible */
+	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
+	    file_data->tzhandle == SMCINVOKE_TZ_ROOT_OBJ)
+		goto out;
+
+	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_SERVER) {
+		mutex_lock(&g_smcinvoke_lock);
+		if (g_server_info &&
+		    g_server_info->server_id == file_data->server_id)
+			g_server_info = NULL;
+		mutex_unlock(&g_smcinvoke_lock);
+		goto out;
+	}
+
+	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ) {
+		if (smcinvoke_alloc_shm(&in_shm, SMCINVOKE_TZ_MIN_BUF_SIZE))
+			goto out;
+
+		if (smcinvoke_alloc_shm(&out_shm, SMCINVOKE_TZ_MIN_BUF_SIZE)) {
+			smcinvoke_free_shm(&in_shm);
+			goto out;
+		}
+
+		smcinvoke_release_tz_object(&in_shm, &out_shm,
+					     file_data->tzhandle);
+		smcinvoke_free_shm(&in_shm);
+		smcinvoke_free_shm(&out_shm);
+	}
+
+out:
+	kfree(file_data);
+	filp->private_data = NULL;
+	return 0;
+}
+
+static const struct file_operations g_smcinvoke_fops = {
+	.owner		= THIS_MODULE,
+	.unlocked_ioctl	= smcinvoke_ioctl,
+	.compat_ioctl	= smcinvoke_ioctl,
+	.open		= smcinvoke_open,
+	.release	= smcinvoke_release,
+};
+
+/* ------------------------------------------------------------------ */
+/* Platform driver / device registration                              */
+/* ------------------------------------------------------------------ */
+
+static int smcinvoke_probe(struct platform_device *pdev)
+{
+	unsigned int baseminor = 0, count = 1;
+	int rc;
+
+	rc = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+	if (rc) {
+		pr_err("dma_set_mask_and_coherent failed %d\n", rc);
+		return rc;
+	}
+
+	rc = alloc_chrdev_region(&smcinvoke_device_no, baseminor, count,
+				 SMCINVOKE_DEV);
+	if (rc < 0) {
+		pr_err("chrdev_region failed %d for %s\n", rc, SMCINVOKE_DEV);
+		return rc;
+	}
+
+	driver_class = class_create(SMCINVOKE_DEV);
+	if (IS_ERR(driver_class)) {
+		rc = PTR_ERR(driver_class);
+		pr_err("class_create failed %d\n", rc);
+		goto exit_unreg_chrdev_region;
+	}
+
+	class_dev = device_create(driver_class, NULL, smcinvoke_device_no,
+				  NULL, SMCINVOKE_DEV);
+	if (!class_dev) {
+		rc = -ENOMEM;
+		pr_err("device_create failed %d\n", rc);
+		goto exit_destroy_class;
+	}
+
+	cdev_init(&smcinvoke_cdev, &g_smcinvoke_fops);
+	smcinvoke_cdev.owner = THIS_MODULE;
+
+	rc = cdev_add(&smcinvoke_cdev,
+		      MKDEV(MAJOR(smcinvoke_device_no), 0), count);
+	if (rc < 0) {
+		pr_err("cdev_add failed %d for %s\n", rc, SMCINVOKE_DEV);
+		goto exit_destroy_device;
+	}
+
+	return 0;
+
+exit_destroy_device:
+	device_destroy(driver_class, smcinvoke_device_no);
+exit_destroy_class:
+	class_destroy(driver_class);
+exit_unreg_chrdev_region:
+	unregister_chrdev_region(smcinvoke_device_no, count);
+	return rc;
+}
+
+static void smcinvoke_remove(struct platform_device *pdev)
+{
+	cdev_del(&smcinvoke_cdev);
+	device_destroy(driver_class, smcinvoke_device_no);
+	class_destroy(driver_class);
+	unregister_chrdev_region(smcinvoke_device_no, 1);
+
+	mutex_lock(&g_smcinvoke_lock);
+	kfree(g_server_info);
+	g_server_info = NULL;
+	mutex_unlock(&g_smcinvoke_lock);
+	
+}
+
+static const struct of_device_id smcinvoke_match[] = {
+	{ .compatible = "qcom,smcinvoke" },
+	{ },
+};
+MODULE_DEVICE_TABLE(of, smcinvoke_match);
+
+static struct platform_driver smcinvoke_plat_driver = {
+	.probe	= smcinvoke_probe,
+	.remove	= smcinvoke_remove,
+	.driver	= {
+		.name		= "smcinvoke",
+		.of_match_table	= smcinvoke_match,
+	},
+};
+
+static int smcinvoke_init(void)
+{
+	return platform_driver_register(&smcinvoke_plat_driver);
+}
+
+static void smcinvoke_exit(void)
+{
+	platform_driver_unregister(&smcinvoke_plat_driver);
+}
+
+module_init(smcinvoke_init);
+module_exit(smcinvoke_exit);
+
+MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("Qualcomm SMC Invoke driver (minimal smcinvoke port)");
+MODULE_AUTHOR("piano-kali");
