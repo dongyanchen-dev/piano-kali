@@ -1,0 +1,31 @@
+From: Minis <minis@local>
+Subject: [PATCH] 0015: enable virtual network interface CONFIGs (match Android 18 ifaces)
+
+Android kernel has 18 network interfaces (lo/dummy/ifb/tunl/gre/gretap/
+erspan/vti/sit/ip6tnl/ip6gre/wlan0/p2p0/wifi-aware/wlan2). Our CI
+kernel only creates wlan0/wlan2 because the virtual tunnel/shaping
+interfaces are not enabled. Add the CONFIGs so Linux matches Android.
+
+Signed-off-by: Minis <minis@local>
+---
+ arch/arm64/configs/defconfig | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/arch/arm64/configs/defconfig b/arch/arm64/configs/defconfig
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -277,3 +277,15 @@ CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE=y
+ CONFIG_QCOM_QSEECOM=y
+ CONFIG_QCOM_QSEECOM_UEFISECAPP=y
++CONFIG_DUMMY=y
++CONFIG_IFB=y
++CONFIG_NET_TUNNEL=y
++CONFIG_NET_IPGRE=y
++CONFIG_NET_IPGRE_DECRYPT=y
++CONFIG_NET_IPGRE_ENCRYPT=y
++CONFIG_NET_ERSPAN=y
++CONFIG_NET_VTI=y
++CONFIG_NET_VTI6=y
++CONFIG_NET_SIT=y
++CONFIG_NET_IP6_TUNNEL=y
++CONFIG_NET_IP6GRE=y
