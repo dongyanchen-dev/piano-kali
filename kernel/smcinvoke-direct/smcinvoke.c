@@ -190,13 +190,14 @@ struct smcinvoke_shm {
 static DEFINE_MUTEX(g_smcinvoke_lock);
 static struct smcinvoke_server_info *g_server_info;
 
+static const struct file_operations g_smcinvoke_fops;
+
 static struct miscdevice smcinvoke_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "smcinvoke",
 	.fops = &g_smcinvoke_fops,
 };
 
-static const struct file_operations g_smcinvoke_fops;
 
 /* ------------------------------------------------------------------ */
 /* SHM allocation                                                      */
