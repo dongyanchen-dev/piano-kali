@@ -12,9 +12,7 @@
 #define pr_fmt(fmt) "smcinvoke: %s: " fmt, __func__
 
 #include <linux/module.h>
-#include <linux/mod_devicetable.h>
-#include <linux/device.h>
-#include <linux/platform_device.h>
+#include <linux/miscdevice.h>
 #include <linux/slab.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -192,10 +190,11 @@ struct smcinvoke_shm {
 static DEFINE_MUTEX(g_smcinvoke_lock);
 static struct smcinvoke_server_info *g_server_info;
 
-static dev_t smcinvoke_device_no;
-static struct cdev smcinvoke_cdev;
-static struct class *driver_class;
-static struct device *class_dev;
+static struct miscdevice smcinvoke_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "smcinvoke",
+	.fops = &g_smcinvoke_fops,
+};
 
 static const struct file_operations g_smcinvoke_fops;
 
@@ -772,100 +771,37 @@ static const struct file_operations g_smcinvoke_fops = {
 };
 
 /* ------------------------------------------------------------------ */
-/* Platform driver / device registration                              */
+/* Device registration (misc: no DT node needed)                      */
 /* ------------------------------------------------------------------ */
-
-static int smcinvoke_probe(struct platform_device *pdev)
-{
-	unsigned int baseminor = 0, count = 1;
-	int rc;
-
-	rc = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
-	if (rc) {
-		pr_err("dma_set_mask_and_coherent failed %d\n", rc);
-		return rc;
-	}
-
-	rc = alloc_chrdev_region(&smcinvoke_device_no, baseminor, count,
-				 SMCINVOKE_DEV);
-	if (rc < 0) {
-		pr_err("chrdev_region failed %d for %s\n", rc, SMCINVOKE_DEV);
-		return rc;
-	}
-
-	driver_class = class_create(SMCINVOKE_DEV);
-	if (IS_ERR(driver_class)) {
-		rc = PTR_ERR(driver_class);
-		pr_err("class_create failed %d\n", rc);
-		goto exit_unreg_chrdev_region;
-	}
-
-	class_dev = device_create(driver_class, NULL, smcinvoke_device_no,
-				  NULL, SMCINVOKE_DEV);
-	if (!class_dev) {
-		rc = -ENOMEM;
-		pr_err("device_create failed %d\n", rc);
-		goto exit_destroy_class;
-	}
-
-	cdev_init(&smcinvoke_cdev, &g_smcinvoke_fops);
-	smcinvoke_cdev.owner = THIS_MODULE;
-
-	rc = cdev_add(&smcinvoke_cdev,
-		      MKDEV(MAJOR(smcinvoke_device_no), 0), count);
-	if (rc < 0) {
-		pr_err("cdev_add failed %d for %s\n", rc, SMCINVOKE_DEV);
-		goto exit_destroy_device;
-	}
-
-	return 0;
-
-exit_destroy_device:
-	device_destroy(driver_class, smcinvoke_device_no);
-exit_destroy_class:
-	class_destroy(driver_class);
-exit_unreg_chrdev_region:
-	unregister_chrdev_region(smcinvoke_device_no, count);
-	return rc;
-}
-
-static void smcinvoke_remove(struct platform_device *pdev)
-{
-	cdev_del(&smcinvoke_cdev);
-	device_destroy(driver_class, smcinvoke_device_no);
-	class_destroy(driver_class);
-	unregister_chrdev_region(smcinvoke_device_no, 1);
-
-	mutex_lock(&g_smcinvoke_lock);
-	kfree(g_server_info);
-	g_server_info = NULL;
-	mutex_unlock(&g_smcinvoke_lock);
-	
-}
-
-static const struct of_device_id smcinvoke_match[] = {
-	{ .compatible = "qcom,smcinvoke" },
-	{ },
-};
-MODULE_DEVICE_TABLE(of, smcinvoke_match);
-
-static struct platform_driver smcinvoke_plat_driver = {
-	.probe	= smcinvoke_probe,
-	.remove	= smcinvoke_remove,
-	.driver	= {
-		.name		= "smcinvoke",
-		.of_match_table	= smcinvoke_match,
-	},
-};
 
 static int smcinvoke_init(void)
 {
-	return platform_driver_register(&smcinvoke_plat_driver);
+	int rc;
+
+	rc = dma_set_mask_and_coherent(&smcinvoke_misc.this_device,
+				     DMA_BIT_MASK(64));
+	if (rc) {
+		pr_err("dma_set_mask failed %d\n", rc);
+		return rc;
+	}
+
+	rc = misc_register(&smcinvoke_misc);
+	if (rc) {
+		pr_err("misc_register failed %d\n", rc);
+		return rc;
+	}
+
+	class_dev = &smcinvoke_misc.this_device;
+	return 0;
 }
 
 static void smcinvoke_exit(void)
 {
-	platform_driver_unregister(&smcinvoke_plat_driver);
+	misc_deregister(&smcinvoke_misc);
+	mutex_lock(&g_smcinvoke_lock);
+	kfree(g_server_info);
+	g_server_info = NULL;
+	mutex_unlock(&g_smcinvoke_lock);
 }
 
 module_init(smcinvoke_init);

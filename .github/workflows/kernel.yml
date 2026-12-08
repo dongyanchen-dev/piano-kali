@@ -259,6 +259,46 @@ jobs:
           fi
           echo "local fixes applied"
 
+      - name: Install smcinvoke driver directly (patch hunks were malformed)
+        run: |
+          # The smcinvoke build-system patch kept failing git apply (hunk
+          # context mismatch on the CI runner). Copy the driver file and append
+          # the three build-system lines with python instead - no git apply.
+          cp kernel/smcinvoke-direct/smcinvoke.c \
+              piano/drivers/firmware/qcom/smcinvoke.c
+
+          python3 - <<'PYEOF'
+          path = "piano/drivers/firmware/qcom/Makefile"
+          with open(path) as f:
+              src = f.read()
+          if "smcinvoke" not in src:
+              with open(path, "a") as f:
+                  f.write("obj-$(CONFIG_SMCINVOKE)\t+= smcinvoke.o\n")
+              print("Makefile: appended")
+          else:
+              print("Makefile: already present")
+
+          path = "piano/drivers/firmware/qcom/Kconfig"
+          with open(path) as f:
+              src = f.read()
+          if "config SMCINVOKE" not in src:
+              with open(path, "a") as f:
+                  f.write('\nconfig SMCINVOKE\n\ttristate "Qualcomm SMC Invoke driver (smcinvoke)"\n\tdepends on QCOM_SCM\n\thelp\n\t  Minimal port: /dev/smcinvoke char device + INVOKE_REQ (0xc0209801),\n\t  SERVER_REQ (0xc0109803), ACCEPT_REQ (0xc0209802) ioctls. SMC via\n\t  qcom_scm_qtee_invoke_smc() (function ID 0x12820602, owner 0x82).\n')
+              print("Kconfig: appended")
+          else:
+              print("Kconfig: already present")
+
+          path = "piano/arch/arm64/configs/piano-diagnostic.config"
+          with open(path) as f:
+              src = f.read()
+          if "CONFIG_SMCINVOKE" not in src:
+              with open(path, "a") as f:
+                  f.write("CONFIG_SMCINVOKE=m\n")
+              print("piano-diagnostic.config: appended")
+          else:
+              print("piano-diagnostic.config: already present")
+          PYEOF
+
       - name: Patch the GPU chip id reported to userspace
         run: |
           # MSM_PARAM_CHIP_ID ORs the GPU speedbin into the high 32 bits when
