@@ -419,6 +419,53 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* Userspace handle -> TZ handle mapping                              */
+/* ------------------------------------------------------------------ */
+
+#define SMCINVOKE_USERSPACE_OBJ_NULL	(-1)
+
+#define UHANDLE_IS_FD(h)	((h) >= 0)
+#define UHANDLE_IS_NULL(h)	((h) == SMCINVOKE_USERSPACE_OBJ_NULL)
+#define UHANDLE_IS_CB_OBJ(h)	((h) < SMCINVOKE_USERSPACE_OBJ_NULL)
+
+/*
+ * A file descriptor that points at a /dev/smcinvoke object carries its TZ
+ * handle in private_data; anything else is not a TZ object we can pass to
+ * the secure world.
+ */
+static bool is_remote_obj(int32_t uhandle, struct smcinvoke_file_data **tzobj)
+{
+	struct fd f = fdget(uhandle);
+	bool ret = false;
+
+	if (f.file && f.file->f_op == &g_smcinvoke_fops) {
+		*tzobj = f.file->private_data;
+		ret = true;
+	}
+	fdput(f);
+	return ret;
+}
+
+static int get_tzhandle_from_uhandle(int32_t uhandle, uint32_t *tzhandle)
+{
+	struct smcinvoke_file_data *tzobj = NULL;
+
+	if (UHANDLE_IS_NULL(uhandle)) {
+		*tzhandle = SMCINVOKE_TZ_OBJ_NULL;
+		return 0;
+	}
+
+	if (UHANDLE_IS_FD(uhandle) && is_remote_obj(uhandle, &tzobj)) {
+		*tzhandle = tzobj->tzhandle;
+		return 0;
+	}
+
+	/* CB objects need the pending-cbobj machinery, which this trimmed
+	 * driver does not implement yet. */
+	return -EBADF;
+}
+
+/* ------------------------------------------------------------------ */
 /* Marshalling                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -444,6 +491,7 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 				 u32 tzhandle, u8 *buf, size_t buf_size)
 {
 	int i = 0;
+	int ret;
 	size_t offset;
 	union smcinvoke_tz_args *tz_args;
 	const struct smcinvoke_msg_hdr msg_hdr = {
@@ -490,11 +538,20 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 		offset += args_buf[i].b.size;
 	}
 
-	/* OI: tz handle of the input object */
+	/* OI: real TZ handle for the input object */
 	for (i = OBJECT_COUNTS_INDEX_OI(req->counts);
 	     i < OBJECT_COUNTS_INDEX_OI(req->counts) +
-	     OBJECT_COUNTS_NUM_OI(req->counts); i++)
-		tz_args[i].handle = args_buf[i].o.fd;
+	     OBJECT_COUNTS_NUM_OI(req->counts); i++) {
+		u32 tzh = 0;
+
+		ret = get_tzhandle_from_uhandle(args_buf[i].o.fd, &tzh);
+		if (ret) {
+			pr_err("bad input object fd %lld\n",
+			       (long long)args_buf[i].o.fd);
+			return ret;
+		}
+		tz_args[i].handle = (s32)tzh;
+	}
 
 	/* OO: tz handle of the output object (TZ fills, driver wraps in fd) */
 	for (i = OBJECT_COUNTS_INDEX_OO(req->counts);
