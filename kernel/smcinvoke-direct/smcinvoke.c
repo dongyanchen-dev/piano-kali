@@ -14,6 +14,8 @@
 #include <linux/module.h>
 #include <linux/miscdevice.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
+#include <linux/gfp.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/anon_inodes.h>
@@ -189,7 +191,6 @@ struct smcinvoke_shm {
 
 static DEFINE_MUTEX(g_smcinvoke_lock);
 static struct smcinvoke_server_info *g_server_info;
-static struct device *class_dev;
 
 static const struct file_operations g_smcinvoke_fops;
 
@@ -228,11 +229,17 @@ static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
 	if (padded == 0)
 		return -EINVAL;
 
-	shm->vaddr = dma_alloc_coherent(class_dev,
-					padded, &shm->paddr, GFP_KERNEL);
+	/*
+	 * The misc device has no DMA configuration (dma_set_mask fails with
+	 * -EIO on it), so use phys-contiguous pages from the buddy allocator
+	 * instead.  ARM64 keeps a linear map for all RAM, so virt_to_phys()
+	 * yields an address the secure world can consume directly.
+	 */
+	shm->vaddr = alloc_pages_exact(padded, GFP_KERNEL | __GFP_ZERO);
 	if (!shm->vaddr)
 		return -ENOMEM;
 
+	shm->paddr = virt_to_phys(shm->vaddr);
 	shm->size = padded;
 	return 0;
 }
@@ -242,8 +249,7 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
 	if (!shm || !shm->vaddr)
 		return;
 
-	dma_free_coherent(class_dev, shm->size,
-			  shm->vaddr, shm->paddr);
+	free_pages_exact(shm->vaddr, shm->size);
 	memset(shm, 0, sizeof(*shm));
 }
 
@@ -783,17 +789,6 @@ static int smcinvoke_init(void)
 	rc = misc_register(&smcinvoke_misc);
 	if (rc) {
 		pr_err("misc_register failed %d\n", rc);
-		return rc;
-	}
-
-	/* this_device is valid only after a successful misc_register() */
-	class_dev = smcinvoke_misc.this_device;
-
-	rc = dma_set_mask_and_coherent(class_dev, DMA_BIT_MASK(64));
-	if (rc) {
-		pr_err("dma_set_mask failed %d\n", rc);
-		misc_deregister(&smcinvoke_misc);
-		class_dev = NULL;
 		return rc;
 	}
 
