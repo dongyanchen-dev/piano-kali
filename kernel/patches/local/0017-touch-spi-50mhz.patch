@@ -1,0 +1,27 @@
+From: Minis <minis@local>
+Subject: [PATCH] 0017: raise touch SPI clock 19.2MHz -> 50MHz
+
+The Novatek NT36532E stream driver reads one 5192-byte frame from the
+panel on every IRQ with a synchronous SPI transfer.  At 19.2MHz a frame
+takes ~2.2ms of wire time plus controller overhead, which shows up as
+the measured BF-sequence jitter (8ms idle, 26ms under load) and makes
+touch feel laggy on this 144Hz panel.  Raise the bus to 50MHz, which
+NT36532 supports and which cuts the per-frame transfer to ~0.8ms.
+
+Signed-off-by: Minis <minis@local>
+---
+ arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+@@ -1807,7 +1807,7 @@
+ 		compatible = "novatek,nt36532e";
+ 		panel = <&panel>;
+ 		reg = <0>;
+-		spi-max-frequency = <19200000>;
++		spi-max-frequency = <50000000>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <162 IRQ_TYPE_EDGE_RISING>;
+ 		/* Stock firmware per panel module, indexed by the ID pin level. */
