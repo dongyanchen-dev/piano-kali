@@ -15,6 +15,7 @@
 #include <linux/miscdevice.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/arm-smccc.h>
 #include <linux/gfp.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -258,35 +259,61 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
 /* ------------------------------------------------------------------ */
 
 /*
- * qcom_scm_qtee_invoke_smc() (drivers/firmware/qcom/qcom_scm.c) builds
- *     desc = { svc = QCOM_SCM_SVC_SMCINVOKE (0x06),
- *              cmd = QCOM_SCM_SMCINVOKE_INVOKE (0x02),
- *              owner = ARM_SMCCC_OWNER_TRUSTED_OS (0x82) }
- * and __scm_smc_call() encodes the SMC function ID as
- *     ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL, ARM_SMCCC_SMC_64,
- *                        0x82, SCM_SMC_FNID(0x06, 0x02)) = 0x12820602
- * with x1 = arginfo (4 args: RW, VAL, RW, VAL) and
- * x2..x5 = in_paddr, in_len, out_paddr, out_len.
+ * The Qualcomm vendor kernel encodes the SMC function ID with its own
+ * private layout, not the standard ARM SMCCC one that mainline
+ * ARM_SMCCC_CALL_VAL() produces:
+ *
+ *   vendor:   (type << 28) | (conv << 24) | (owner << 16) | (svc << 8 | cmd)
+ *   mainline: (type << 31) | (conv << 30) | (owner << 24) | funcid
+ *
+ * For smcinvoke the vendor value (verified against the stock
+ * si_core_module.ko on this board) is
+ *
+ *   owner = 0x82 (TRUSTED_OS), svc = 0x06, cmd = 0x02
+ *   -> function ID 0x12820602, arginfo 0x4222
+ *
+ * qcom_scm_qtee_invoke_smc() would re-encode this through the mainline
+ * macro and hand the secure world 0x72000602, which it rejects with
+ * -EINVAL.  Issue the raw SMC ourselves so the vendor encoding is
+ * preserved.
  */
+#define SMCINVOKE_SMC_FNID	0x12820602UL
+#define SMCINVOKE_SMC_ARGINFO	0x4222UL
+
 static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			       struct smcinvoke_shm *out_shm,
 			       s32 *result, u64 *response_type)
 {
-	int ret, retry;
+	struct arm_smccc_res res;
+	int retry;
 
 	for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
-		ret = qcom_scm_qtee_invoke_smc(in_shm->paddr, in_shm->size,
-					       out_shm->paddr, out_shm->size,
-					       (u64 *)result, response_type);
-		if (ret != -EBUSY)
-			return ret;
+		memset(&res, 0, sizeof(res));
+		arm_smccc_smc(SMCINVOKE_SMC_FNID, SMCINVOKE_SMC_ARGINFO,
+			      in_shm->paddr, in_shm->size,
+			      out_shm->paddr, out_shm->size, 0, 0, &res);
+
+		if ((s32)res.a0 != -EBUSY)
+			break;
 
 		pr_warn_ratelimited("secure side busy, retry %d/%d\n",
 				    retry + 1, SMCINVOKE_SCM_EBUSY_MAX_RETRY);
 		msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
 	}
 
-	return ret;
+	pr_info("smc id=0x%lx arginfo=0x%lx in=0x%llx/%zu out=0x%llx/%zu -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
+		(unsigned long)SMCINVOKE_SMC_FNID, (unsigned long)SMCINVOKE_SMC_ARGINFO,
+		(u64)in_shm->paddr, in_shm->size,
+		(u64)out_shm->paddr, out_shm->size,
+		(unsigned long)res.a0, (unsigned long)res.a1,
+		(unsigned long)res.a2);
+
+	if (response_type)
+		*response_type = res.a0;
+	if (result)
+		*result = (s32)res.a1;
+
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */
