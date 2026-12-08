@@ -14,6 +14,7 @@ on:
     branches: [kylin-kernel]
     paths:
       - kernel/patches/**
+      - kernel/smcinvoke-direct/**
       - tools/apply-gpu-reclaim-fixes.py
       - .github/workflows/kernel.yml
   workflow_dispatch:

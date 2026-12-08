@@ -189,6 +189,7 @@ struct smcinvoke_shm {
 
 static DEFINE_MUTEX(g_smcinvoke_lock);
 static struct smcinvoke_server_info *g_server_info;
+static struct device *class_dev;
 
 static const struct file_operations g_smcinvoke_fops;
 
@@ -779,20 +780,23 @@ static int smcinvoke_init(void)
 {
 	int rc;
 
-	rc = dma_set_mask_and_coherent(&smcinvoke_misc.this_device,
-				     DMA_BIT_MASK(64));
-	if (rc) {
-		pr_err("dma_set_mask failed %d\n", rc);
-		return rc;
-	}
-
 	rc = misc_register(&smcinvoke_misc);
 	if (rc) {
 		pr_err("misc_register failed %d\n", rc);
 		return rc;
 	}
 
-	class_dev = &smcinvoke_misc.this_device;
+	/* this_device is valid only after a successful misc_register() */
+	class_dev = smcinvoke_misc.this_device;
+
+	rc = dma_set_mask_and_coherent(class_dev, DMA_BIT_MASK(64));
+	if (rc) {
+		pr_err("dma_set_mask failed %d\n", rc);
+		misc_deregister(&smcinvoke_misc);
+		class_dev = NULL;
+		return rc;
+	}
+
 	return 0;
 }
 
