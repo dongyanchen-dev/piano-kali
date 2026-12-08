@@ -311,8 +311,27 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
  * -EINVAL.  Issue the raw SMC ourselves so the vendor encoding is
  * preserved.
  */
-#define SMCINVOKE_SMC_FNID	0x12820602UL
-#define SMCINVOKE_SMC_ARGINFO	0x4222UL
+/*
+ * Both the SMC function ID and the arginfo are module parameters so the
+ * encoding can be probed on hardware without a rebuild.  The vendor
+ * sources and the disassembled si_core_module.ko disagree on the exact
+ * value (0x32000602 vs 0x12820602), so try them at insmod time:
+ *
+ *   insmod smcinvoke.ko smc_fnid=0x32000602
+ *
+ * Known candidates:
+ *   0x32000602  SMC32, owner 50 (TRUSTED_OS), svc 6, cmd 2   (vendor source)
+ *   0x12820602  QTI private layout, owner 0x82              (.ko constant)
+ *   0x72000602  mainline ARM_SMCCC_CALL_VAL, SMC64 owner 50
+ *   0x42000602  mainline ARM_SMCCC_CALL_VAL, SMC64 owner 2
+ */
+static unsigned long smc_fnid = 0x32000602UL;
+module_param(smc_fnid, ulong, 0644);
+MODULE_PARM_DESC(smc_fnid, "SMC function ID for smcinvoke (default 0x32000602)");
+
+static unsigned long smc_arginfo = 0x4222UL;
+module_param(smc_arginfo, ulong, 0644);
+MODULE_PARM_DESC(smc_arginfo, "SMC arginfo word (default 0x4222)");
 
 static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			       struct smcinvoke_shm *out_shm,
@@ -323,7 +342,7 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 
 	for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
 		memset(&res, 0, sizeof(res));
-		arm_smccc_smc(SMCINVOKE_SMC_FNID, SMCINVOKE_SMC_ARGINFO,
+		arm_smccc_smc(smc_fnid, smc_arginfo,
 			      in_shm->paddr, in_shm->size,
 			      out_shm->paddr, out_shm->size, 0, 0, &res);
 
@@ -336,7 +355,7 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 	}
 
 	pr_info("smc id=0x%lx arginfo=0x%lx in=0x%llx/%zu out=0x%llx/%zu -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
-		(unsigned long)SMCINVOKE_SMC_FNID, (unsigned long)SMCINVOKE_SMC_ARGINFO,
+		smc_fnid, smc_arginfo,
 		(u64)in_shm->paddr, in_shm->size,
 		(u64)out_shm->paddr, out_shm->size,
 		(unsigned long)res.a0, (unsigned long)res.a1,
