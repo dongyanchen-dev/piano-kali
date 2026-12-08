@@ -325,13 +325,13 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
  *   0x72000602  mainline ARM_SMCCC_CALL_VAL, SMC64 owner 50
  *   0x42000602  mainline ARM_SMCCC_CALL_VAL, SMC64 owner 2
  */
-static unsigned long smc_fnid = 0x32000602UL;
+static unsigned long smc_fnid = 0x72000602UL;
 module_param(smc_fnid, ulong, 0644);
-MODULE_PARM_DESC(smc_fnid, "SMC function ID for smcinvoke (default 0x32000602)");
+MODULE_PARM_DESC(smc_fnid, "SMC function ID for smcinvoke (default 0x72000602)");
 
-static unsigned long smc_arginfo = 0x4222UL;
+static unsigned long smc_arginfo = 0x224UL;
 module_param(smc_arginfo, ulong, 0644);
-MODULE_PARM_DESC(smc_arginfo, "SMC arginfo word (default 0x4222)");
+MODULE_PARM_DESC(smc_arginfo, "SMC arginfo word (default 0x224 = QTI layout, nargs in bits 3:0)");
 
 static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			       struct smcinvoke_shm *out_shm,
