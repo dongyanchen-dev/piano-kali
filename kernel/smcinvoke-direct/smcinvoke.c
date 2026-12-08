@@ -436,10 +436,11 @@ out:
 static bool is_remote_obj(int32_t uhandle, struct smcinvoke_file_data **tzobj)
 {
 	struct fd f = fdget(uhandle);
+	struct file *file = fd_file(f);
 	bool ret = false;
 
-	if (f.file && f.file->f_op == &g_smcinvoke_fops) {
-		*tzobj = f.file->private_data;
+	if (file && file->f_op == &g_smcinvoke_fops) {
+		*tzobj = file->private_data;
 		ret = true;
 	}
 	fdput(f);
