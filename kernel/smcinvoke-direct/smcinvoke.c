@@ -361,12 +361,18 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		(unsigned long)res.a0, (unsigned long)res.a1,
 		(unsigned long)res.a2);
 
+	/* __scm_smc_call() convention: a0 = SMC status (0 = success),
+	 * a1 = response_type, a2 = result, a3 = data. */
 	if (response_type)
-		*response_type = res.a0;
+		*response_type = res.a1;
 	if (result)
-		*result = (s32)res.a1;
+		*result = (s32)res.a2;
 
-	return 0;
+	/* Show what the secure world left in the out buffer. */
+	print_hex_dump(KERN_INFO, "smcinvoke out: ", DUMP_PREFIX_OFFSET,
+		       16, 1, out_shm->vaddr, 64, false);
+
+	return (int)res.a0 ? -EIO : 0;
 }
 
 /* ------------------------------------------------------------------ */
