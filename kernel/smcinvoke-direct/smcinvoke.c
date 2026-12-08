@@ -184,7 +184,17 @@ struct smcinvoke_shm {
 	void *vaddr;
 	dma_addr_t paddr;
 	size_t size;
+	u64 bridge_handle;
+	bool bridged;
 };
+
+/* From include/dt-bindings/firmware/qcom,scm.h */
+#define SMCINVOKE_VMID_HLOS	0x3
+
+/* Exported by qcom_scm.c but not declared in the public header. */
+extern int qcom_scm_shm_bridge_enable(struct device *scm_dev);
+/* qcom_tzmem.c: size_and_flags = size | (1 << QCOM_SHM_BRIDGE_NUM_VM_SHIFT) */
+#define SMCINVOKE_BRIDGE_NUM_VM_SHIFT	9
 
 /* ------------------------------------------------------------------ */
 /* Globals                                                             */
@@ -221,6 +231,7 @@ static struct miscdevice smcinvoke_misc = {
 static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
 {
 	size_t padded;
+	int ret;
 
 	if (WARN_ON(!shm || !size))
 		return -EINVAL;
@@ -242,6 +253,26 @@ static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
 
 	shm->paddr = virt_to_phys(shm->vaddr);
 	shm->size = padded;
+
+	/*
+	 * The secure world can only touch pages that are registered through
+	 * the TZ shared-memory bridge; plain buddy pages come back as
+	 * QSEECOM_RESULT_FAILURE from the invoke.
+	 */
+	ret = qcom_scm_shm_bridge_create(shm->paddr | QCOM_SCM_PERM_RW,
+					 shm->paddr | QCOM_SCM_PERM_RW,
+					 padded | (1 << SMCINVOKE_BRIDGE_NUM_VM_SHIFT),
+					 SMCINVOKE_VMID_HLOS,
+					 &shm->bridge_handle);
+	if (ret) {
+		pr_err("shm_bridge_create failed %d (paddr 0x%llx size %zu)\n",
+		       ret, (u64)shm->paddr, padded);
+		free_pages_exact(shm->vaddr, padded);
+		memset(shm, 0, sizeof(*shm));
+		return ret;
+	}
+
+	shm->bridged = true;
 	return 0;
 }
 
@@ -249,6 +280,9 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
 {
 	if (!shm || !shm->vaddr)
 		return;
+
+	if (shm->bridged)
+		qcom_scm_shm_bridge_delete(shm->bridge_handle);
 
 	free_pages_exact(shm->vaddr, shm->size);
 	memset(shm, 0, sizeof(*shm));
@@ -818,6 +852,15 @@ static int smcinvoke_init(void)
 		pr_err("misc_register failed %d\n", rc);
 		return rc;
 	}
+
+	/*
+	 * Turn the TZ shared-memory bridge on before the first invoke; the
+	 * vendor driver does the same from qtee_shmbridge_allocate_shm().
+	 * A failure here is not fatal - some TZ builds do not need it.
+	 */
+	rc = qcom_scm_shm_bridge_enable(smcinvoke_misc.this_device);
+	if (rc)
+		pr_warn("shm_bridge_enable returned %d (continuing)\n", rc);
 
 	return 0;
 }
