@@ -2,9 +2,9 @@
 /*
  * qsee_loader — minimal QSEECom app loader probe.
  *
- * The fingerprint TA is a classic QSEECom trustlet: it must be handed to the
+ * The fingerprint TA is a classic QSEECom trustlet: it has to be handed to the
  * TEE with QSEOS_APP_START (TZ app manager) before anything can talk to it.
- * This module does exactly that, with no qseecom driver in the tree.
+ * This module does that without the proprietary qseecom driver.
  *
  * SMC ids (TZ_SYSCALL_CREATE_SMC_ID(50, 1, cmd) | ARM_SMCCC fast-call bit):
  *   APP_START     0x72000101   args: mdt_len, img_len, phy_addr  (all VAL)
@@ -13,6 +13,10 @@
  *
  * Argument word (QTI layout): nargs in bits 3:0, two bits per argument
  * (00 = value, 01 = read-only buffer, 10 = read/write buffer) from bit 4.
+ *
+ * Buffers must live in memory the TEE can actually read: the SCM pool is
+ * capped at 256 KiB, so a private pool is created with a 32 MiB ceiling.
+ * Plain kmalloc memory is rejected by the secure world (0x80000001).
  *
  * The image is the b00..b0N split trustlet concatenated into one file:
  *   cat fingerpr_ann.b0* > /lib/firmware/goodix/fingerpr_ann.img
@@ -36,6 +40,8 @@
 #define ARGINFO_2_RW_VAL	(2u | (2u << 4) | (0u << 6))
 #define ARGINFO_3_VAL		(3u)
 
+#define POOL_MAX_SIZE		(32 * 1024 * 1024)
+
 static char *app_name = "fingerpr_ann";
 module_param(app_name, charp, 0444);
 MODULE_PARM_DESC(app_name, "TA name for APP_LOOKUP");
@@ -48,7 +54,7 @@ static ulong mdt_len = 568;
 module_param(mdt_len, ulong, 0444);
 MODULE_PARM_DESC(mdt_len, "size of the b00 header segment");
 
-extern struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void);
+static struct qcom_tzmem_pool *pool;
 
 static void show(const char *tag, const struct arm_smccc_res *r)
 {
@@ -63,16 +69,17 @@ static int do_lookup(u32 *app_id)
 	char *name;
 	size_t len = strlen(app_name);
 
-	name = kzalloc(64, GFP_KERNEL);
+	name = qcom_tzmem_alloc(pool, 64, GFP_KERNEL);
 	if (!name)
 		return -ENOMEM;
+	memset(name, 0, 64);
 	strscpy(name, app_name, 64);
 
 	memset(&res, 0, sizeof(res));
 	arm_smccc_smc(TZ_APP_LOOKUP_ID, ARGINFO_2_RW_VAL,
-		      virt_to_phys(name), len, 0, 0, 0, 0, &res);
+		      qcom_tzmem_to_phys(name), len, 0, 0, 0, 0, &res);
 	show("APP_LOOKUP", &res);
-	kfree(name);
+	qcom_tzmem_free(name);
 
 	/* result[0]=a1 status, result[1]=a2 resp type (0xEE01 = app id),
 	 * result[2]=a3 payload */
@@ -83,7 +90,7 @@ static int do_lookup(u32 *app_id)
 	return -ENOENT;
 }
 
-static int do_start(const void *img, size_t img_len, phys_addr_t pa, u32 *app_id)
+static int do_start(size_t img_len, phys_addr_t pa, u32 *app_id)
 {
 	struct arm_smccc_res res;
 	int retry;
@@ -107,17 +114,44 @@ static int do_start(const void *img, size_t img_len, phys_addr_t pa, u32 *app_id
 
 static int __init qsee_loader_init(void)
 {
-	struct qcom_tzmem_pool *pool;
+	/*
+	 * The secure world only accepts ONE SHM bridge, so the pool must be
+	 * created with its whole area up front (STATIC, one bridge) instead of
+	 * growing on demand (each growth would create a second bridge and fail
+	 * with -EBUSY).
+	 */
+	struct qcom_tzmem_pool_config cfg = {
+		.initial_size = POOL_MAX_SIZE,
+		.policy = QCOM_TZMEM_POLICY_STATIC,
+		.increment = 0,
+		.max_size = POOL_MAX_SIZE,
+	};
 	struct file *f;
-	void *buf = NULL;
+	void *buf;
 	phys_addr_t pa;
 	loff_t size;
 	ssize_t n;
 	u32 app_id = 0;
-	int ret = -EIO;
+	int ret;
 
 	pr_info("qsee_loader: app=%s image=%s mdt_len=%lu\n",
 		app_name, img_path, mdt_len);
+
+	pool = qcom_tzmem_pool_new(&cfg);
+	if (IS_ERR(pool)) {
+		/*
+		 * Most likely the SCM pool already owns the single SHM bridge.
+		 * Fall back to it: the lookup still works (64 bytes), the image
+		 * allocation will not, and the logs will say which is which.
+		 */
+		pr_warn("qsee_loader: own pool failed (%ld), using SCM pool\n",
+			PTR_ERR(pool));
+		pool = qcom_scm_get_tzmem_pool();
+		if (!pool) {
+			pr_err("qsee_loader: no tzmem pool at all\n");
+			return -ENODEV;
+		}
+	}
 
 	/* 1. is it already in the TEE? */
 	if (!do_lookup(&app_id)) {
@@ -133,19 +167,13 @@ static int __init qsee_loader_init(void)
 		return PTR_ERR(f);
 	}
 	size = i_size_read(file_inode(f));
-	if (size <= 0 || size > 64 * 1024 * 1024) {
+	if (size <= 0 || size > POOL_MAX_SIZE) {
 		pr_err("qsee_loader: bad image size %lld\n", size);
 		fput(f);
 		return -EINVAL;
 	}
 
-	/* 3. TEE-visible memory: contiguous and physically addressable */
-	pool = qcom_scm_get_tzmem_pool();
-	if (!pool) {
-		pr_err("qsee_loader: no tzmem pool\n");
-		fput(f);
-		return -ENODEV;
-	}
+	/* 3. TEE-visible memory from our own (larger) pool */
 	buf = qcom_tzmem_alloc(pool, size, GFP_KERNEL);
 	if (!buf) {
 		pr_err("qsee_loader: tzmem_alloc(%lld) failed\n", size);
@@ -153,21 +181,23 @@ static int __init qsee_loader_init(void)
 		return -ENOMEM;
 	}
 	pa = qcom_tzmem_to_phys(buf);
+	pr_info("qsee_loader: image buffer phys=0x%llx size=%lld\n",
+		(u64)pa, size);
 
 	n = kernel_read(f, buf, size, NULL);
 	fput(f);
 	if (n != size) {
 		pr_err("qsee_loader: read %zd of %lld\n", n, size);
-		goto out_free;
+		qcom_tzmem_free(buf);
+		return -EIO;
 	}
-	pr_info("qsee_loader: image %lld bytes at phys 0x%llx\n",
-		size, (u64)pa);
 
 	/* 4. hand it to the TEE */
-	ret = do_start(buf, size, pa, &app_id);
+	ret = do_start(size, pa, &app_id);
 	if (ret) {
 		pr_err("qsee_loader: APP_START failed (%d)\n", ret);
-		goto out_free;
+		qcom_tzmem_free(buf);
+		return ret;
 	}
 	pr_info("qsee_loader: APP_START ok, app_id=%u\n", app_id);
 
@@ -176,15 +206,15 @@ static int __init qsee_loader_init(void)
 		pr_info("qsee_loader: verified, app_id=%u\n", app_id);
 	else
 		pr_warn("qsee_loader: lookup after start still fails\n");
-	ret = 0;
 
-out_free:
 	qcom_tzmem_free(buf);
-	return ret;
+	return 0;
 }
 
 static void __exit qsee_loader_exit(void)
 {
+	if (!IS_ERR_OR_NULL(pool))
+		qcom_tzmem_pool_free(pool);
 	pr_info("qsee_loader: unloaded\n");
 }
 
