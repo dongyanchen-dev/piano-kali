@@ -322,6 +322,33 @@ jobs:
               print("qcom_scm.c: EXPORT_SYMBOL_GPL(qcom_scm_get_tzmem_pool) added")
           PYEOF
 
+          # Minimal QSEECom app loader probe (fingerprint TA has to be handed
+          # to the TEE with QSEOS_APP_START before anything can reach it).
+          cp kernel/smcinvoke-direct/qsee_loader.c \
+              piano/drivers/firmware/qcom/qsee_loader.c
+
+          python3 - <<'PYEOF'
+          def ensure(path, needle, text):
+              with open(path) as f:
+                  src = f.read()
+              if needle in src:
+                  print("%s: already present" % path)
+                  return
+              with open(path, "a") as f:
+                  f.write(text)
+              print("%s: appended" % path)
+
+          ensure("piano/drivers/firmware/qcom/Makefile", "qsee_loader",
+                 "obj-$(CONFIG_QSEE_LOADER)\t+= qsee_loader.o\n")
+          ensure("piano/drivers/firmware/qcom/Kconfig", "config QSEE_LOADER",
+                 '\nconfig QSEE_LOADER\n\ttristate "Minimal QSEECom TA loader probe"\n'
+                 '\tdepends on QCOM_SCM\n\thelp\n'
+                 '\t  Hands a split trustlet (b00..b0N) to the TEE via QSEOS_APP_START\n'
+                 '\t  without the proprietary qseecom driver.\n')
+          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_QSEE_LOADER",
+                 "CONFIG_QSEE_LOADER=m\n")
+          PYEOF
+
       - name: Patch the GPU chip id reported to userspace
         run: |
           # MSM_PARAM_CHIP_ID ORs the GPU speedbin into the high 32 bits when
