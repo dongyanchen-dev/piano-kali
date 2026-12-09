@@ -27,6 +27,7 @@
 #include <linux/of_platform.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_tzmem.h>
 
 /* ------------------------------------------------------------------ */
 /* Minimal uapi (normally in include/uapi/linux/smcinvoke.h)          */
@@ -186,6 +187,7 @@ struct smcinvoke_shm {
 	size_t size;
 	u64 bridge_handle;
 	bool bridged;
+	bool tzmem;
 };
 
 /* From include/dt-bindings/firmware/qcom,scm.h */
@@ -231,7 +233,7 @@ static struct miscdevice smcinvoke_misc = {
 static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
 {
 	size_t padded;
-	int ret;
+	struct qcom_tzmem_pool *pool;
 
 	if (WARN_ON(!shm || !size))
 		return -EINVAL;
@@ -242,37 +244,26 @@ static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
 		return -EINVAL;
 
 	/*
-	 * The misc device has no DMA configuration (dma_set_mask fails with
-	 * -EIO on it), so use phys-contiguous pages from the buddy allocator
-	 * instead.  ARM64 keeps a linear map for all RAM, so virt_to_phys()
-	 * yields an address the secure world can consume directly.
+	 * Allocate through the TZ memory pool.  That pool already owns the
+	 * single SHM bridge the secure world accepts.  Two alternatives were
+	 * measured on this SM8750 board and both fail:
+	 *   - qcom_scm_shm_bridge_create() on top of buddy pages returns
+	 *     -EBUSY because tzmem already registered a bridge, and
+	 *   - plain buddy pages without any bridge are rejected by QSEE
+	 *     (QSEECOM_RESULT_FAILURE).
 	 */
-	shm->vaddr = alloc_pages_exact(padded, GFP_KERNEL | __GFP_ZERO);
+	pool = qcom_scm_get_tzmem_pool();
+	if (!pool)
+		return -ENODEV;
+
+	shm->vaddr = qcom_tzmem_alloc(pool, padded, GFP_KERNEL);
 	if (!shm->vaddr)
 		return -ENOMEM;
 
-	shm->paddr = virt_to_phys(shm->vaddr);
+	shm->paddr = qcom_tzmem_to_phys(shm->vaddr);
 	shm->size = padded;
-
-	/*
-	 * The secure world can only touch pages that are registered through
-	 * the TZ shared-memory bridge; plain buddy pages come back as
-	 * QSEECOM_RESULT_FAILURE from the invoke.
-	 */
-	ret = qcom_scm_shm_bridge_create(shm->paddr | QCOM_SCM_PERM_RW,
-					 shm->paddr | QCOM_SCM_PERM_RW,
-					 padded | (1 << SMCINVOKE_BRIDGE_NUM_VM_SHIFT),
-					 SMCINVOKE_VMID_HLOS,
-					 &shm->bridge_handle);
-	if (ret) {
-		pr_err("shm_bridge_create failed %d (paddr 0x%llx size %zu)\n",
-		       ret, (u64)shm->paddr, padded);
-		free_pages_exact(shm->vaddr, padded);
-		memset(shm, 0, sizeof(*shm));
-		return ret;
-	}
-
-	shm->bridged = true;
+	shm->bridged = false;
+	shm->tzmem = true;
 	return 0;
 }
 
@@ -284,7 +275,10 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
 	if (shm->bridged)
 		qcom_scm_shm_bridge_delete(shm->bridge_handle);
 
-	free_pages_exact(shm->vaddr, shm->size);
+	if (shm->tzmem)
+		qcom_tzmem_free(shm->vaddr);
+	else
+		free_pages_exact(shm->vaddr, shm->size);
 	memset(shm, 0, sizeof(*shm));
 }
 
