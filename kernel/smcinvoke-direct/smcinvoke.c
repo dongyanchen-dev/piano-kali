@@ -195,6 +195,13 @@ struct smcinvoke_shm {
 
 /* Exported by qcom_scm.c but not declared in the public header. */
 extern int qcom_scm_shm_bridge_enable(struct device *scm_dev);
+
+/*
+ * qcom_scm.c builds the TZ memory pool but never declares or exports the
+ * getter; the CI step "Install smcinvoke driver directly" adds the
+ * EXPORT_SYMBOL_GPL for it, otherwise this module fails to link.
+ */
+extern struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void);
 /* qcom_tzmem.c: size_and_flags = size | (1 << QCOM_SHM_BRIDGE_NUM_VM_SHIFT) */
 #define SMCINVOKE_BRIDGE_NUM_VM_SHIFT	9
 

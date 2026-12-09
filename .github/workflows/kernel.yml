@@ -300,6 +300,28 @@ jobs:
               print("piano-diagnostic.config: already present")
           PYEOF
 
+          # qcom_scm.c keeps the TZ memory pool private: no header declaration
+          # and no EXPORT_SYMBOL.  smcinvoke is built as a module (=m), so
+          # without the export modpost fails with an undefined symbol.
+          python3 - <<'PYEOF'
+          import re
+          path = "piano/drivers/firmware/qcom/qcom_scm.c"
+          with open(path) as f:
+              src = f.read()
+          if "EXPORT_SYMBOL_GPL(qcom_scm_get_tzmem_pool)" in src:
+              print("qcom_scm.c: already exported")
+          else:
+              m = re.search(
+                  r"struct qcom_tzmem_pool \*qcom_scm_get_tzmem_pool\(void\)\s*\{.*?\n\}\n",
+                  src, re.S)
+              if not m:
+                  raise SystemExit("qcom_scm_get_tzmem_pool() not found in qcom_scm.c")
+              src = src[:m.end()] + "\nEXPORT_SYMBOL_GPL(qcom_scm_get_tzmem_pool);\n" + src[m.end():]
+              with open(path, "w") as f:
+                  f.write(src)
+              print("qcom_scm.c: EXPORT_SYMBOL_GPL(qcom_scm_get_tzmem_pool) added")
+          PYEOF
+
       - name: Patch the GPU chip id reported to userspace
         run: |
           # MSM_PARAM_CHIP_ID ORs the GPU speedbin into the high 32 bits when
