@@ -42,6 +42,9 @@
 
 #define POOL_MAX_SIZE		(32 * 1024 * 1024)
 
+/* Exported by qcom_scm.c through a CI patch, not declared in any header. */
+extern struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void);
+
 static char *app_name = "fingerpr_ann";
 module_param(app_name, charp, 0444);
 MODULE_PARM_DESC(app_name, "TA name for APP_LOOKUP");
