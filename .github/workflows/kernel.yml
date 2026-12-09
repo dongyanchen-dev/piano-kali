@@ -322,6 +322,54 @@ jobs:
               print("qcom_scm.c: EXPORT_SYMBOL_GPL(qcom_scm_get_tzmem_pool) added")
           PYEOF
 
+          # The SCM TZ memory pool is created with a 256 KiB ceiling and grows
+          # on demand.  Every growth registers a new SHM bridge, and the
+          # secure world accepts only one - so a 12 MiB trustlet image can
+          # never be placed.  Reserve the whole area at probe time instead
+          # (memory is still unfragmented there) and keep a pool failure
+          # non-fatal so SCM itself always comes up.
+          python3 - <<'PYEOF'
+          path = "piano/drivers/firmware/qcom/qcom_scm.c"
+          with open(path) as f:
+              src = f.read()
+
+          old_pool = ("\tpool_config.initial_size = 0;\n"
+                      "\tpool_config.policy = QCOM_TZMEM_POLICY_ON_DEMAND;\n"
+                      "\tpool_config.max_size = SZ_256K;\n")
+          new_pool = ("\tpool_config.initial_size = SZ_16M;\n"
+                      "\tpool_config.policy = QCOM_TZMEM_POLICY_STATIC;\n"
+                      "\tpool_config.max_size = SZ_16M;\n")
+
+          if "pool_config.max_size = SZ_16M;" in src:
+              print("qcom_scm.c: pool already enlarged")
+          else:
+              if old_pool not in src:
+                  raise SystemExit("pool config snippet not found in qcom_scm.c")
+              src = src.replace(old_pool, new_pool)
+
+          old_fail = ("\tscm->mempool = devm_qcom_tzmem_pool_new(scm->dev, &pool_config);\n"
+                      "\tif (IS_ERR(scm->mempool))\n"
+                      "\t\treturn dev_err_probe(scm->dev, PTR_ERR(scm->mempool),\n"
+                      "\t\t\t\t     \"Failed to create the SCM memory pool\\n\");\n")
+          new_fail = ("\tscm->mempool = devm_qcom_tzmem_pool_new(scm->dev, &pool_config);\n"
+                      "\tif (IS_ERR(scm->mempool)) {\n"
+                      "\t\tdev_warn(scm->dev, \"no TZ memory pool (%ld), continuing\\n\",\n"
+                      "\t\t\t PTR_ERR(scm->mempool));\n"
+                      "\t\tscm->mempool = NULL;\n"
+                      "\t}\n")
+
+          if new_fail in src:
+              print("qcom_scm.c: pool failure already non-fatal")
+          else:
+              if old_fail not in src:
+                  raise SystemExit("pool probe snippet not found in qcom_scm.c")
+              src = src.replace(old_fail, new_fail)
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("qcom_scm.c: TZ pool -> 16M static, failure is non-fatal")
+          PYEOF
+
           # Minimal QSEECom app loader probe (fingerprint TA has to be handed
           # to the TEE with QSEOS_APP_START before anything can reach it).
           cp kernel/smcinvoke-direct/qsee_loader.c \

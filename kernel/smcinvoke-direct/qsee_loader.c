@@ -140,19 +140,21 @@ static int __init qsee_loader_init(void)
 	pr_info("qsee_loader: app=%s image=%s mdt_len=%lu\n",
 		app_name, img_path, mdt_len);
 
-	pool = qcom_tzmem_pool_new(&cfg);
-	if (IS_ERR(pool)) {
-		/*
-		 * Most likely the SCM pool already owns the single SHM bridge.
-		 * Fall back to it: the lookup still works (64 bytes), the image
-		 * allocation will not, and the logs will say which is which.
-		 */
-		pr_warn("qsee_loader: own pool failed (%ld), using SCM pool\n",
-			PTR_ERR(pool));
-		pool = qcom_scm_get_tzmem_pool();
-		if (!pool) {
-			pr_err("qsee_loader: no tzmem pool at all\n");
-			return -ENODEV;
+	/*
+	 * Prefer the pool the SCM driver already owns: the CI patch reserves
+	 * its whole 16 MiB area at probe time, so it is the only one that can
+	 * ever get the single SHM bridge the secure world accepts.  A private
+	 * pool is only a fallback (it will usually fail with -EBUSY at bridge
+	 * creation, or -ENOMEM once memory is fragmented).
+	 */
+	pool = qcom_scm_get_tzmem_pool();
+	if (!pool) {
+		pr_warn("qsee_loader: no SCM pool, creating a private one\n");
+		pool = qcom_tzmem_pool_new(&cfg);
+		if (IS_ERR(pool)) {
+			pr_err("qsee_loader: pool_new failed (%ld)\n",
+			       PTR_ERR(pool));
+			return PTR_ERR(pool);
 		}
 	}
 
