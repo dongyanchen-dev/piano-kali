@@ -186,7 +186,10 @@ struct smcinvoke_server_info {
 };
 
 #define SMCINVOKE_RESULT_INBOUND_REQ_NEEDED	3
-#define SMCINVOKE_CB_RSP_FNID			0x72000601UL
+/* vendor value; the 64-bit variant (0x72000601) is tried as a fallback */
+static unsigned long cb_rsp_fnid = 0x32000601UL;
+module_param(cb_rsp_fnid, ulong, 0644);
+MODULE_PARM_DESC(cb_rsp_fnid, "SMC function ID for the callback response");
 #define SMCINVOKE_CB_RSP_ARGINFO		0x22UL	/* 2 args: BUF_RW, VAL */
 
 /* defined below; the callback marshaller needs it earlier */
@@ -696,7 +699,7 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		 */
 		process_inbound_req(out_shm);
 
-		fnid = SMCINVOKE_CB_RSP_FNID;
+		fnid = cb_rsp_fnid;
 		arginfo = SMCINVOKE_CB_RSP_ARGINFO;
 		pa_in = out_shm->paddr;
 		sz_in = out_shm->size;
