@@ -606,6 +606,37 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 	if (result)
 		return 0;
 
+	/*
+	 * Clear everything past the buffers.  TZ reads that tail as a
+	 * piggyback message (version/op/counts); stale bytes from the request
+	 * look like an OBJECT_OP_RELEASE request and the whole answer is
+	 * rejected with BADOBJ.  The vendor does the same memset in
+	 * process_piggyback_cb_data().
+	 */
+	{
+		u32 max_off = 0, max_sz = 0;
+		unsigned int k;
+
+		for (k = 0; k < OBJECT_COUNTS_NUM_BI(req->hdr.counts) +
+				     OBJECT_COUNTS_NUM_BO(req->hdr.counts); k++) {
+			if (tz[k].b.offset > max_off) {
+				max_off = tz[k].b.offset;
+				max_sz = tz[k].b.size;
+			}
+		}
+		if (max_off) {
+			size_t tail = max_off + max_sz;
+
+			tail = (tail + SMCINVOKE_ARGS_ALIGN_SIZE - 1) &
+			       ~(size_t)(SMCINVOKE_ARGS_ALIGN_SIZE - 1);
+			if (tail < req_len) {
+				memset((u8 *)req + tail, 0, req_len - tail);
+				pr_info("cb tail cleared from 0x%zx to 0x%zx\n",
+					tail, req_len);
+			}
+		}
+	}
+
 	for (i = 0; i < total; i++) {
 		union smcinvoke_arg a;
 
