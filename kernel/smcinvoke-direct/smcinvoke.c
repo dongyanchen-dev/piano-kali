@@ -693,56 +693,55 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			       s32 *result, u64 *response_type)
 {
 	struct arm_smccc_res res;
-	unsigned long fnid = smc_fnid;
-	unsigned long arginfo = smc_arginfo;
-	phys_addr_t pa_in = in_shm->paddr, pa_out = out_shm->paddr;
-	size_t sz_in = in_shm->size, sz_out = out_shm->size;
 	int retry, rounds;
 
-	for (rounds = 0; rounds < 8; rounds++) {
-		for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
-			memset(&res, 0, sizeof(res));
-			arm_smccc_smc(fnid, arginfo, pa_in, sz_in,
-				      pa_out, sz_out, 0, 0, &res);
+	/* 1. the invoke itself */
+	for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
+		memset(&res, 0, sizeof(res));
+		arm_smccc_smc(smc_fnid, smc_arginfo,
+			      in_shm->paddr, in_shm->size,
+			      out_shm->paddr, out_shm->size, 0, 0, &res);
 
-			if ((s32)res.a0 != -EBUSY)
-				break;
-
-			pr_warn_ratelimited("secure side busy, retry %d/%d\n",
-					    retry + 1,
-					    SMCINVOKE_SCM_EBUSY_MAX_RETRY);
-			msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
-		}
-
-		pr_info("smc id=0x%lx arginfo=0x%lx in=0x%llx/%zu out=0x%llx/%zu -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
-			fnid, arginfo, (u64)pa_in, sz_in, (u64)pa_out, sz_out,
-			(unsigned long)res.a0, (unsigned long)res.a1,
-			(unsigned long)res.a2);
-
-		/* __scm_smc_call() convention: a0 = SMC status (0 = success),
-		 * a1 = response_type, a2 = result, a3 = data. */
-		if (response_type)
-			*response_type = res.a1;
-		if (result)
-			*result = (s32)res.a2;
-
-		print_hex_dump(KERN_INFO, "smcinvoke in:  ", DUMP_PREFIX_OFFSET,
-			       16, 1, in_shm->vaddr, 128, false);
-		print_hex_dump(KERN_INFO, "smcinvoke out: ", DUMP_PREFIX_OFFSET,
-			       16, 1, out_shm->vaddr, 64, false);
-
-		if ((int)res.a0)
-			return -EIO;
-
-		if ((u64)res.a1 != SMCINVOKE_RESULT_INBOUND_REQ_NEEDED)
+		if ((s32)res.a0 != -EBUSY)
 			break;
 
-		/*
-		 * TZ wrote a callback request into the out buffer.  Serve it and
-		 * answer with CB_RSP.  If the answer asks for yet another callback
-		 * TZ has already written the next request into that same buffer,
-		 * so loop back and serve it - do not resend the old answer.
-		 */
+		pr_warn_ratelimited("secure side busy, retry %d/%d\n",
+				    retry + 1, SMCINVOKE_SCM_EBUSY_MAX_RETRY);
+		msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
+	}
+
+	pr_info("smc id=0x%lx arginfo=0x%lx in=0x%llx/%zu out=0x%llx/%zu -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
+		smc_fnid, smc_arginfo,
+		(u64)in_shm->paddr, in_shm->size,
+		(u64)out_shm->paddr, out_shm->size,
+		(unsigned long)res.a0, (unsigned long)res.a1,
+		(unsigned long)res.a2);
+
+	print_hex_dump(KERN_INFO, "smcinvoke in:  ", DUMP_PREFIX_OFFSET,
+		       16, 1, in_shm->vaddr, 128, false);
+	print_hex_dump(KERN_INFO, "smcinvoke out: ", DUMP_PREFIX_OFFSET,
+		       16, 1, out_shm->vaddr, 64, false);
+
+	if (response_type)
+		*response_type = res.a1;
+	if (result)
+		*result = (s32)res.a2;
+
+	if ((int)res.a0)
+		return -EIO;
+
+	/*
+	 * 2. serve the callbacks TZ asks for.
+	 *
+	 * The order matters: TZ leaves the request in the out buffer, we fill
+	 * that same buffer with the answer and send it back as a CB response.
+	 * If the answer is accepted but TZ wants yet another callback it has
+	 * already written the next request into the buffer, so go straight
+	 * back to process_inbound_req() - do not resend anything.
+	 */
+	for (rounds = 0;
+	     rounds < 8 && (u64)res.a1 == SMCINVOKE_RESULT_INBOUND_REQ_NEEDED;
+	     rounds++) {
 		process_inbound_req(out_shm);
 
 		memset(&res, 0, sizeof(res));
@@ -752,22 +751,13 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			(unsigned long)res.a0, (unsigned long)res.a1,
 			(unsigned long)res.a2);
 
-		if (result)
-			*result = (s32)res.a2;
 		if (response_type)
 			*response_type = res.a1;
+		if (result)
+			*result = (s32)res.a2;
 
 		if ((int)res.a0)
 			return -EIO;
-		if ((u64)res.a1 != SMCINVOKE_RESULT_INBOUND_REQ_NEEDED)
-			break;
-
-		fnid = cb_rsp_fnid;
-		arginfo = SMCINVOKE_CB_RSP_ARGINFO;
-		pa_in = out_shm->paddr;
-		sz_in = out_shm->size;
-		pa_out = 0;
-		sz_out = 0;
 	}
 
 	return 0;
