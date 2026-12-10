@@ -409,8 +409,15 @@ jobs:
           # Android's dynamic partitions are EROFS; without this we cannot
           # mount them read-only from Linux.
           ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_EROFS_FS",
-                 "CONFIG_EROFS_FS=y\nCONFIG_EROFS_FS_ZIP=y\n"
-                 "CONFIG_EROFS_FS_ZIP_LZMA=y\nCONFIG_EROFS_FS_ZIP_DEFLATE=y\n")
+                 "CONFIG_EROFS_FS=y\n"
+                 "CONFIG_EROFS_FS_XATTR=y\n"
+                 "CONFIG_EROFS_FS_POSIX_ACL=y\n"
+                 "CONFIG_EROFS_FS_SECURITY=y\n"
+                 "CONFIG_EROFS_FS_BACKED_BY_FILE=y\n"
+                 "CONFIG_EROFS_FS_ZIP=y\n"
+                 "CONFIG_EROFS_FS_ZIP_LZMA=y\n"
+                 "CONFIG_EROFS_FS_ZIP_DEFLATE=y\n"
+                 "CONFIG_EROFS_FS_ZIP_ZSTD=y\n")
           PYEOF
 
       - name: Patch the GPU chip id reported to userspace
