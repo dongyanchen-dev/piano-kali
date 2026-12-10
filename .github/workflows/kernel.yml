@@ -406,6 +406,11 @@ jobs:
                  '\t  without the proprietary qseecom driver.\n')
           ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_QSEE_LOADER",
                  "CONFIG_QSEE_LOADER=m\n")
+          # Android's dynamic partitions are EROFS; without this we cannot
+          # mount them read-only from Linux.
+          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_EROFS_FS",
+                 "CONFIG_EROFS_FS=y\nCONFIG_EROFS_FS_ZIP=y\n"
+                 "CONFIG_EROFS_FS_ZIP_LZMA=y\nCONFIG_EROFS_FS_ZIP_DEFLATE=y\n")
           PYEOF
 
       - name: Patch the GPU chip id reported to userspace
