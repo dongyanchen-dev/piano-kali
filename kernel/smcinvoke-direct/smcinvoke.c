@@ -690,7 +690,6 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 	phys_addr_t pa_in = in_shm->paddr, pa_out = out_shm->paddr;
 	size_t sz_in = in_shm->size, sz_out = out_shm->size;
 	int retry, rounds;
-	size_t save_len;
 
 	for (rounds = 0; rounds < 8; rounds++) {
 		for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
@@ -719,7 +718,6 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		if (result)
 			*result = (s32)res.a2;
 
-		save_len = min_t(size_t, out_shm->size, SMCINVOKE_TZ_MIN_BUF_SIZE);
 		print_hex_dump(KERN_INFO, "smcinvoke in:  ", DUMP_PREFIX_OFFSET,
 			       16, 1, in_shm->vaddr, 128, false);
 		print_hex_dump(KERN_INFO, "smcinvoke out: ", DUMP_PREFIX_OFFSET,
@@ -739,52 +737,15 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		process_inbound_req(out_shm);
 
 		/*
-		 * TZ rejects some answers with BADOBJ and we do not know which
-		 * field it dislikes.  Keep the marshalled answer, then try a few
-		 * shapes and stop at the first one the secure world accepts.
+		 * Send the answer once.  Repeating the same CB response consumes the
+		 * pending callback again and derails the secure side.
 		 */
-		{
-			u8 *saved = kmalloc(save_len, GFP_KERNEL);
-			unsigned int v;
-
-			if (saved)
-				memcpy(saved, out_shm->vaddr, save_len);
-
-			for (v = 0; saved && v < 4; v++) {
-				struct smcinvoke_tzcb_req *r = out_shm->vaddr;
-				s32 original = r->result;
-
-				memcpy(out_shm->vaddr, saved, save_len);
-
-				switch (v) {
-				case 1:	/* drop op/counts: pure answer */
-					r->hdr.op = 0;
-					r->hdr.counts = 0;
-					break;
-				case 2:	/* drop the object handle */
-					r->hdr.tzhandle = 0;
-					break;
-				case 3:	/* echo the request's result field */
-					r->result = original;
-					break;
-				default:
-					break;
-				}
-
-				memset(&res, 0, sizeof(res));
-				arm_smccc_smc(cb_rsp_fnid,
-					      SMCINVOKE_CB_RSP_ARGINFO,
-					      out_shm->paddr, out_shm->size,
-					      0, 0, 0, 0, &res);
-				pr_info("cb rsp variant %u -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
-					v, (unsigned long)res.a0,
-					(unsigned long)res.a1,
-					(unsigned long)res.a2);
-				if (!(s32)res.a2)
-					break;
-			}
-			kfree(saved);
-		}
+		memset(&res, 0, sizeof(res));
+		arm_smccc_smc(cb_rsp_fnid, SMCINVOKE_CB_RSP_ARGINFO,
+			      out_shm->paddr, out_shm->size, 0, 0, 0, 0, &res);
+		pr_info("cb rsp -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
+			(unsigned long)res.a0, (unsigned long)res.a1,
+			(unsigned long)res.a2);
 
 		/* the last answer is the one that counts */
 		if (result)
