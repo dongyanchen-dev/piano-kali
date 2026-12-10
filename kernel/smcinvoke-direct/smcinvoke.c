@@ -730,16 +730,13 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			break;
 
 		/*
-		 * TZ wants to call a userspace callback object.  Hand the
-		 * request over, collect the answer into the out buffer and
-		 * send it back as a CB response.
+		 * TZ wrote a callback request into the out buffer.  Serve it and
+		 * answer with CB_RSP.  If the answer asks for yet another callback
+		 * TZ has already written the next request into that same buffer,
+		 * so loop back and serve it - do not resend the old answer.
 		 */
 		process_inbound_req(out_shm);
 
-		/*
-		 * Send the answer once.  Repeating the same CB response consumes the
-		 * pending callback again and derails the secure side.
-		 */
 		memset(&res, 0, sizeof(res));
 		arm_smccc_smc(cb_rsp_fnid, SMCINVOKE_CB_RSP_ARGINFO,
 			      out_shm->paddr, out_shm->size, 0, 0, 0, 0, &res);
@@ -747,26 +744,22 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			(unsigned long)res.a0, (unsigned long)res.a1,
 			(unsigned long)res.a2);
 
-		/* the last answer is the one that counts */
 		if (result)
 			*result = (s32)res.a2;
 		if (response_type)
 			*response_type = res.a1;
 
-		/*
-		 * Keep going while TZ asks for more callbacks; the answer we
-		 * just sent lives in out_shm and is what the next round reads.
-		 */
-		if ((u64)res.a1 == SMCINVOKE_RESULT_INBOUND_REQ_NEEDED) {
-			fnid = cb_rsp_fnid;
-			arginfo = SMCINVOKE_CB_RSP_ARGINFO;
-			pa_in = out_shm->paddr;
-			sz_in = out_shm->size;
-			pa_out = 0;
-			sz_out = 0;
-			continue;
-		}
-		break;
+		if ((int)res.a0)
+			return -EIO;
+		if ((u64)res.a1 != SMCINVOKE_RESULT_INBOUND_REQ_NEEDED)
+			break;
+
+		fnid = cb_rsp_fnid;
+		arginfo = SMCINVOKE_CB_RSP_ARGINFO;
+		pa_in = out_shm->paddr;
+		sz_in = out_shm->size;
+		pa_out = 0;
+		sz_out = 0;
 	}
 
 	return 0;
