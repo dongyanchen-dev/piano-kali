@@ -567,65 +567,58 @@ static int tzcb_to_user(const struct smcinvoke_tzcb_req *req, size_t req_len,
 	return 0;
 }
 
-/* Reverse direction: userspace answer -> TZ wire format. */
+/*
+ * Reverse direction: userspace answer -> TZ wire format.
+ *
+ * Mirrors marshal_out_tzcb_req(): carry the result, stop there when it is not
+ * zero, copy buffer-out payloads into the offsets TZ itself asked for (they
+ * are not recomputed) and translate object-out handles.
+ */
 static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
-			  u64 ubuf, u32 ulen)
+			  u64 ubuf, u32 ulen, s32 result)
 {
 	union smcinvoke_tz_args *tz = req->args;
 	u32 total = OBJECT_COUNTS_TOTAL(req->hdr.counts);
-	size_t off = sizeof(*req) + sizeof(union smcinvoke_tz_args) * total;
 	u32 i;
 
-	off = tzcb_align(off);
+	req->result = result;
+	if (result)
+		return 0;
+
 	for (i = 0; i < total; i++) {
 		union smcinvoke_arg a;
 
-		if (copy_from_user(&a, (void __user *)(uintptr_t)(ubuf + i * sizeof(a)),
-				   sizeof(a)))
+		if (copy_from_user(&a, (void __user *)(uintptr_t)
+				   (ubuf + i * sizeof(a)), sizeof(a)))
 			return -EFAULT;
 
-		if (i < OBJECT_COUNTS_INDEX_OI(req->hdr.counts) ||
-		    (i >= OBJECT_COUNTS_INDEX_OO(req->hdr.counts) &&
-		     i < OBJECT_COUNTS_INDEX_OO(req->hdr.counts) +
-			 OBJECT_COUNTS_NUM_OO(req->hdr.counts))) {
-			/* buffers in are already there; objects pass through */
-			if (i >= OBJECT_COUNTS_INDEX_OO(req->hdr.counts)) {
-				tz[i].handle = (s32)a.o.fd;
-				continue;
-			}
+		if (i < OBJECT_COUNTS_INDEX_BO(req->hdr.counts))
+			continue;	/* buffer in: already in place */
+
+		if (i >= OBJECT_COUNTS_INDEX_OO(req->hdr.counts)) {
+			u32 tzh;
+
+			/* object out: userspace fd -> TZ handle */
+			if (get_tzhandle_from_uhandle((s32)a.o.fd,
+						      (s32)a.o.cb_server_fd,
+						      &tzh))
+				return -EINVAL;
+			tz[i].handle = (s32)tzh;
+			continue;
 		}
 
-		if (i < OBJECT_COUNTS_INDEX_OI(req->hdr.counts)) {
-			size_t sz = a.b.size;
-
-			off = tzcb_align(off);
-			if (!sz) {
-				tz[i].b.offset = 0;
-				tz[i].b.size = 0;
-				continue;
-			}
-			if (off + sz > req_len)
-				return -EINVAL;
-			if (copy_from_user((u8 *)req + off,
-					   (void __user *)(uintptr_t)a.b.addr, sz))
-				return -EFAULT;
-			tz[i].b.offset = off;
-			tz[i].b.size = sz;
-			off += sz;
-		} else {
-			/* buffer out: hand TZ the region userspace filled */
-			size_t sz = a.b.size;
-
-			off = tzcb_align(off);
-			if (off + sz > req_len)
-				return -EINVAL;
-			if (sz && copy_from_user((u8 *)req + off,
-						 (void __user *)(uintptr_t)a.b.addr, sz))
-				return -EFAULT;
-			tz[i].b.offset = off;
-			tz[i].b.size = sz;
-			off += sz;
-		}
+		/* buffer out: write where TZ expects it */
+		if (a.b.size > tz[i].b.size)
+			return -EINVAL;
+		if (tz[i].b.offset > req_len ||
+		    a.b.size > req_len - tz[i].b.offset)
+			return -EINVAL;
+		if (a.b.size &&
+		    copy_from_user((u8 *)req + tz[i].b.offset,
+				   (void __user *)(uintptr_t)a.b.addr,
+				   a.b.size))
+			return -EFAULT;
+		tz[i].b.size = a.b.size;
 	}
 	return 0;
 }
@@ -1264,17 +1257,12 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		return -EINVAL;
 	}
 	if (ubuf && ulen) {
-		if (tzcb_from_user(txn->req, txn->req_len, ubuf, ulen)) {
+		if (tzcb_from_user(txn->req, txn->req_len, ubuf, ulen,
+				   user_args.result)) {
 			mutex_unlock(&g_smcinvoke_lock);
 			pr_err("accept: marshalling the answer failed\n");
 			return -EFAULT;
 		}
-	}
-	{
-		struct smcinvoke_tzcb_req *rq = txn->req;
-
-		/* the operation outcome travels in the result field */
-		rq->result = user_args.result;
 	}
 	txn->state = CB_TXN_DONE;
 	mutex_unlock(&g_smcinvoke_lock);
