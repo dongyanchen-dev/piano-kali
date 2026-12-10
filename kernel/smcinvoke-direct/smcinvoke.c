@@ -408,6 +408,9 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 		return;
 	}
 
+	print_hex_dump(KERN_INFO, "smcinvoke cb req: ", DUMP_PREFIX_OFFSET,
+		       16, 1, req, min_t(size_t, out_shm->size, 96), false);
+
 	server_id = TZHANDLE_GET_SERVER(req->hdr.tzhandle);
 	pr_info("inbound req: tzhandle=0x%x op=0x%x counts=0x%x server=%u\n",
 		req->hdr.tzhandle, req->hdr.op, req->hdr.counts, server_id);
@@ -461,6 +464,9 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 		req->result = OBJECT_ERROR_ABORT;
 	mutex_unlock(&g_smcinvoke_lock);
 
+	print_hex_dump(KERN_INFO, "smcinvoke cb rsp: ", DUMP_PREFIX_OFFSET,
+		       16, 1, out_shm->vaddr, min_t(size_t, out_shm->size, 96),
+		       false);
 	pr_info("inbound req txn=%u done state=%d wret=%ld\n",
 		txn->txn_id, txn->state, wret);
 
@@ -1227,6 +1233,12 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 			pr_err("accept: marshalling the answer failed\n");
 			return -EFAULT;
 		}
+	}
+	{
+		struct smcinvoke_tzcb_req *rq = txn->req;
+
+		/* the operation outcome travels in the result field */
+		rq->result = user_args.result;
 	}
 	txn->state = 1;
 	mutex_unlock(&g_smcinvoke_lock);
