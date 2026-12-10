@@ -423,6 +423,11 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 		req->result = OBJECT_ERROR_KMEM;
 		return;
 	}
+	/*
+	 * The userspace side only offers cb_buf_size bytes per callback, so
+	 * never queue more than that - otherwise ACCEPT would have to drop the
+	 * request even though its head fits.
+	 */
 	txn->req_len = out_shm->size;
 	txn->state = 0;
 	INIT_LIST_HEAD(&txn->node);
@@ -437,6 +442,8 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 		kfree(txn);
 		return;
 	}
+	if (srv->cb_buf_size && txn->req_len > srv->cb_buf_size)
+		txn->req_len = srv->cb_buf_size;
 	txn->txn_id = ++srv->next_txn_id;
 	list_add_tail(&txn->node, &srv->reqs);
 	mutex_unlock(&g_smcinvoke_lock);
@@ -1034,11 +1041,13 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		if (!list_empty(&srv->reqs))
 			txn = list_first_entry(&srv->reqs,
 					       struct smcinvoke_cb_txn, node);
-		if (txn && (!ubuf || ulen < txn->req_len)) {
+		if (txn && (!ubuf || !ulen)) {
 			txn = NULL;
 		} else if (txn) {
+			size_t n = min((size_t)ulen, txn->req_len);
+
 			if (copy_to_user((void __user *)(uintptr_t)ubuf,
-					 txn->req, txn->req_len))
+					 txn->req, n))
 				txn = NULL;
 		}
 		if (txn) {
