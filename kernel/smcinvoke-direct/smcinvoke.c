@@ -602,6 +602,7 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 	u32 i;
 
 	req->result = result;
+	pr_info("cb answer: result=%d counts=0x%x\n", result, req->hdr.counts);
 	if (result)
 		return 0;
 
@@ -626,6 +627,11 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 			tz[i].handle = (s32)tzh;
 			continue;
 		}
+
+		pr_info("cb arg[%u]: user addr=0x%llx size=%llu -> tz off=0x%x size=0x%x\n",
+			i, (unsigned long long)a.b.addr,
+			(unsigned long long)a.b.size,
+			tz[i].b.offset, tz[i].b.size);
 
 		/* buffer out: write where TZ expects it */
 		if (a.b.size > tz[i].b.size)
