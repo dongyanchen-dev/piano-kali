@@ -1282,6 +1282,18 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		pr_err("accept: no txn %u\n", user_args.txn_id);
 		return -EINVAL;
 	}
+	/*
+	 * Only the thread that was handed this request may answer it.  The
+	 * library retries has_resp with a stale txn_id, and every extra pass
+	 * re-marshals the buffer from a buffer that no longer holds the answer
+	 * - which is what turned the second callback's payload into garbage.
+	 */
+	if (txn->state != CB_TXN_TAKEN) {
+		mutex_unlock(&g_smcinvoke_lock);
+		pr_info("accept: txn %u already answered, ignoring\n",
+			user_args.txn_id);
+		return 0;
+	}
 	if (ubuf && ulen) {
 		if (tzcb_from_user(txn->req, txn->req_len, ubuf, ulen,
 				   user_args.result)) {
