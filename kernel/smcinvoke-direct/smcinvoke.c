@@ -468,6 +468,142 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 	kfree(txn);
 }
 
+
+#define TZCB_ARG_ALIGN	8
+
+static inline size_t tzcb_align(size_t v)
+{
+	return (v + (TZCB_ARG_ALIGN - 1)) & ~(size_t)(TZCB_ARG_ALIGN - 1);
+}
+
+/*
+ * Convert a TZ callback request into the layout userspace expects: an array of
+ * union smcinvoke_arg at buf_addr, with the payload bytes laid out after it.
+ * The TZ wire format is 8-byte {offset,size} descriptors with the payload
+ * inline, which is not the same thing.
+ */
+static int tzcb_to_user(const struct smcinvoke_tzcb_req *req, size_t req_len,
+			u64 ubuf, u32 ulen)
+{
+	const union smcinvoke_tz_args *tz = req->args;
+	u32 total = OBJECT_COUNTS_TOTAL(req->hdr.counts);
+	size_t off = sizeof(union smcinvoke_arg) * total;
+	u32 i;
+
+	if (!ubuf || ulen < off)
+		return -EINVAL;
+
+	for (i = 0; i < total; i++) {
+		union smcinvoke_arg a;
+
+		memset(&a, 0, sizeof(a));
+
+		if (i < OBJECT_COUNTS_INDEX_OI(req->hdr.counts)) {
+			/* buffer in: give userspace an address and copy the data */
+			size_t sz = tz[i].b.size;
+
+			if (!sz)
+				continue;
+			if (tz[i].b.offset > req_len ||
+			    sz > req_len - tz[i].b.offset)
+				return -EINVAL;
+			off = tzcb_align(off);
+			if (off + sz > ulen)
+				return -EINVAL;
+			a.b.addr = ubuf + off;
+			a.b.size = sz;
+			if (copy_to_user((void __user *)(uintptr_t)(ubuf + i * sizeof(a)),
+					 &a, sizeof(a)))
+				return -EFAULT;
+			if (copy_to_user((void __user *)(uintptr_t)a.b.addr,
+					 (const u8 *)req + tz[i].b.offset, sz))
+				return -EFAULT;
+			off += sz;
+		} else {
+			/* buffer out (and objects, passed through as-is) */
+			size_t sz = tz[i].b.size;
+
+			if (i < OBJECT_COUNTS_INDEX_OO(req->hdr.counts)) {
+				off = tzcb_align(off);
+				if (off + sz > ulen)
+					return -EINVAL;
+				a.b.addr = ubuf + off;
+				a.b.size = sz;
+				off += sz;
+			} else {
+				a.o.fd = tz[i].handle;
+			}
+			if (copy_to_user((void __user *)(uintptr_t)(ubuf + i * sizeof(a)),
+					 &a, sizeof(a)))
+				return -EFAULT;
+		}
+	}
+	return 0;
+}
+
+/* Reverse direction: userspace answer -> TZ wire format. */
+static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
+			  u64 ubuf, u32 ulen)
+{
+	union smcinvoke_tz_args *tz = req->args;
+	u32 total = OBJECT_COUNTS_TOTAL(req->hdr.counts);
+	size_t off = sizeof(*req) + sizeof(union smcinvoke_tz_args) * total;
+	u32 i;
+
+	off = tzcb_align(off);
+	for (i = 0; i < total; i++) {
+		union smcinvoke_arg a;
+
+		if (copy_from_user(&a, (void __user *)(uintptr_t)(ubuf + i * sizeof(a)),
+				   sizeof(a)))
+			return -EFAULT;
+
+		if (i < OBJECT_COUNTS_INDEX_OI(req->hdr.counts) ||
+		    (i >= OBJECT_COUNTS_INDEX_OO(req->hdr.counts) &&
+		     i < OBJECT_COUNTS_INDEX_OO(req->hdr.counts) +
+			 OBJECT_COUNTS_NUM_OO(req->hdr.counts))) {
+			/* buffers in are already there; objects pass through */
+			if (i >= OBJECT_COUNTS_INDEX_OO(req->hdr.counts)) {
+				tz[i].handle = (s32)a.o.fd;
+				continue;
+			}
+		}
+
+		if (i < OBJECT_COUNTS_INDEX_OI(req->hdr.counts)) {
+			size_t sz = a.b.size;
+
+			off = tzcb_align(off);
+			if (!sz) {
+				tz[i].b.offset = 0;
+				tz[i].b.size = 0;
+				continue;
+			}
+			if (off + sz > req_len)
+				return -EINVAL;
+			if (copy_from_user((u8 *)req + off,
+					   (void __user *)(uintptr_t)a.b.addr, sz))
+				return -EFAULT;
+			tz[i].b.offset = off;
+			tz[i].b.size = sz;
+			off += sz;
+		} else {
+			/* buffer out: hand TZ the region userspace filled */
+			size_t sz = a.b.size;
+
+			off = tzcb_align(off);
+			if (off + sz > req_len)
+				return -EINVAL;
+			if (sz && copy_from_user((u8 *)req + off,
+						 (void __user *)(uintptr_t)a.b.addr, sz))
+				return -EFAULT;
+			tz[i].b.offset = off;
+			tz[i].b.size = sz;
+			off += sz;
+		}
+	}
+	return 0;
+}
+
 static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			       struct smcinvoke_shm *out_shm,
 			       s32 *result, u64 *response_type)
@@ -1044,10 +1180,9 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		if (txn && (!ubuf || !ulen)) {
 			txn = NULL;
 		} else if (txn) {
-			size_t n = min((size_t)ulen, txn->req_len);
+			struct smcinvoke_tzcb_req *rq = txn->req;
 
-			if (copy_to_user((void __user *)(uintptr_t)ubuf,
-					 txn->req, n))
+			if (tzcb_to_user(rq, txn->req_len, ubuf, ulen))
 				txn = NULL;
 		}
 		if (txn) {
@@ -1087,10 +1222,9 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		return -EINVAL;
 	}
 	if (ubuf && ulen) {
-		size_t n = min(ulen, txn->req_len);
-
-		if (copy_from_user(txn->req, (void __user *)(uintptr_t)ubuf, n)) {
+		if (tzcb_from_user(txn->req, txn->req_len, ubuf, ulen)) {
 			mutex_unlock(&g_smcinvoke_lock);
+			pr_err("accept: marshalling the answer failed\n");
 			return -EFAULT;
 		}
 	}
