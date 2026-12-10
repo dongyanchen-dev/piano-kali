@@ -1020,11 +1020,15 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 	if (!user_args.has_resp) {
 		struct smcinvoke_tzcb_req *r;
 
-		/* Fetch one queued callback request (short wait, so the
-		 * accept threads stay responsive to signals). */
-		wait_event_interruptible_timeout(srv->req_wq,
-						 !list_empty(&srv->reqs),
-						 HZ / 10);
+		/*
+		 * Block until a request shows up, like the vendor driver does.
+		 * Returning early makes the library's accept threads give up
+		 * and the callback is then never answered.
+		 */
+		if (wait_event_interruptible(srv->req_wq,
+					     !list_empty(&srv->reqs) ||
+					     srv->defunct))
+			return -ERESTARTSYS;
 
 		mutex_lock(&g_smcinvoke_lock);
 		if (!list_empty(&srv->reqs))
