@@ -1401,6 +1401,29 @@ static int smcinvoke_init(void)
 	if (rc)
 		pr_warn("shm_bridge_enable returned %d (continuing)\n", rc);
 
+	/*
+	 * TZ accepts exactly one SHM bridge and tzmem sizes its area on the
+	 * first allocation.  A cold boot therefore starts with no area at all,
+	 * the first invoke grabs 4 KiB for its input and the 32 KiB output can
+	 * never be placed (each growth wants a second bridge).  Reserve a large
+	 * chunk once up front and hand it straight back: the area stays, and
+	 * every later allocation is served from it.
+	 */
+	{
+		struct qcom_tzmem_pool *pool = qcom_scm_get_tzmem_pool();
+		void *prime;
+
+		if (pool) {
+			prime = qcom_tzmem_alloc(pool, SZ_16M, GFP_KERNEL);
+			if (prime) {
+				qcom_tzmem_free(prime);
+				pr_info("primed TZ memory pool with %d MiB\n", 16);
+			} else {
+				pr_warn("could not prime the TZ memory pool\n");
+			}
+		}
+	}
+
 	return 0;
 }
 
