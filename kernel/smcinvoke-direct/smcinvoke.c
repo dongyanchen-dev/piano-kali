@@ -162,10 +162,14 @@ struct smcinvoke_file_data {
 	};
 };
 
+#define CB_TXN_QUEUED	0
+#define CB_TXN_TAKEN	1
+#define CB_TXN_DONE	2
+
 struct smcinvoke_cb_txn {
 	struct list_head node;
 	u32 txn_id;
-	int state;		/* 0 = queued, 1 = answered */
+	int state;		/* CB_TXN_* */
 	void *req;		/* copy of the TZ callback request */
 	size_t req_len;
 };
@@ -432,7 +436,7 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 	 * request even though its head fits.
 	 */
 	txn->req_len = out_shm->size;
-	txn->state = 0;
+	txn->state = CB_TXN_QUEUED;
 	INIT_LIST_HEAD(&txn->node);
 
 	mutex_lock(&g_smcinvoke_lock);
@@ -454,11 +458,12 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 	wake_up_interruptible_all(&srv->req_wq);
 
 	wret = wait_event_interruptible_timeout(srv->rsp_wq,
-						txn->state == 1, 5 * HZ);
+						txn->state == CB_TXN_DONE,
+						5 * HZ);
 
 	mutex_lock(&g_smcinvoke_lock);
 	list_del(&txn->node);
-	if (txn->state == 1)
+	if (txn->state == CB_TXN_DONE)
 		memcpy(out_shm->vaddr, txn->req, txn->req_len);
 	else
 		req->result = OBJECT_ERROR_ABORT;
@@ -1195,9 +1200,17 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 			return -ERESTARTSYS;
 
 		mutex_lock(&g_smcinvoke_lock);
-		if (!list_empty(&srv->reqs))
-			txn = list_first_entry(&srv->reqs,
-					       struct smcinvoke_cb_txn, node);
+		{
+			struct smcinvoke_cb_txn *t;
+
+			list_for_each_entry(t, &srv->reqs, node) {
+				if (t->state == CB_TXN_QUEUED) {
+					t->state = CB_TXN_TAKEN;
+					txn = t;
+					break;
+				}
+			}
+		}
 		if (txn && (!ubuf || !ulen)) {
 			txn = NULL;
 		} else if (txn) {
@@ -1263,7 +1276,7 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		/* the operation outcome travels in the result field */
 		rq->result = user_args.result;
 	}
-	txn->state = 1;
+	txn->state = CB_TXN_DONE;
 	mutex_unlock(&g_smcinvoke_lock);
 
 	wake_up_interruptible_all(&srv->rsp_wq);
