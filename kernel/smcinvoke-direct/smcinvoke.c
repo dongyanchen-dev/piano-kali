@@ -70,18 +70,21 @@ struct smcinvoke_cmd_req {
 };
 
 /*
- * 32 bytes on purpose: the vendor device dispatches ACCEPT_REQ as
- * 0xc0209802 == _IOWR(0x98, 2, 32), so the struct must stay 32 bytes
- * (upstream's 56-byte variant would generate 0xc0389802).
+ * 56 bytes, matching upstream and the vendor userspace library, which issues
+ * this as _IOWR(0x98, 2, 56) == 0xc0389802.  (A 32-byte variant would come
+ * out as 0xc0209802 and never reach this handler.)
  */
 struct smcinvoke_accept {
 	__u32 has_resp;
 	__s32 result;
 	__u32 op;
 	__u32 counts;
+	__s32 reserved;
 	__u32 argsize;
 	__u64 txn_id;
-	__u64 cbobj_id;
+	__s64 cbobj_id;
+	__u64 buf_len;
+	__u64 buf_addr;
 };
 
 struct smcinvoke_server {
@@ -808,13 +811,15 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		return -EPERM;
 	}
 
-	/* Minimal subset: the trimmed driver has no TZ->user callback
-	 * delivery loop (no kthread listener), so a callback request
-	 * cannot be served here.  The fingerprint path only uses
-	 * INVOKE_REQ; SERVER/ACCEPT exist so the uapi surface matches
-	 * the vendor driver.
+	/*
+	 * The TZ->user delivery path is not implemented yet: nothing is ever
+	 * queued, so there is no callback request to hand back.  Park the
+	 * caller briefly and report EAGAIN the way the vendor driver does for
+	 * an empty queue - a hard error here just makes the library's accept
+	 * threads spin.
 	 */
-	return -EOPNOTSUPP;
+	msleep(50);
+	return -EAGAIN;
 }
 
 static long smcinvoke_ioctl(struct file *filp, unsigned int cmd,
