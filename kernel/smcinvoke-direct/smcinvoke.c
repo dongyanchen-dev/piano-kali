@@ -796,8 +796,15 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		 * Keep going while TZ asks for more callbacks; the answer we
 		 * just sent lives in out_shm and is what the next round reads.
 		 */
-		if (!(s32)res.a2 && (u64)res.a1 == SMCINVOKE_RESULT_INBOUND_REQ_NEEDED)
+		if ((u64)res.a1 == SMCINVOKE_RESULT_INBOUND_REQ_NEEDED) {
+			fnid = cb_rsp_fnid;
+			arginfo = SMCINVOKE_CB_RSP_ARGINFO;
+			pa_in = out_shm->paddr;
+			sz_in = out_shm->size;
+			pa_out = 0;
+			sz_out = 0;
 			continue;
+		}
 		break;
 	}
 
