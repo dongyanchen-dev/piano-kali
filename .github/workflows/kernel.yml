@@ -336,16 +336,27 @@ jobs:
           old_pool = ("\tpool_config.initial_size = 0;\n"
                       "\tpool_config.policy = QCOM_TZMEM_POLICY_ON_DEMAND;\n"
                       "\tpool_config.max_size = SZ_256K;\n")
-          new_pool = ("\tpool_config.initial_size = SZ_16M;\n"
-                      "\tpool_config.policy = QCOM_TZMEM_POLICY_STATIC;\n"
-                      "\tpool_config.max_size = SZ_16M;\n")
+          # Only raise the ceiling.  Creating the area (and therefore the
+          # SHM bridge) at probe time hangs the boot: the TEE does not answer
+          # that SMC early in kernel init.  The pool still grows on demand,
+          # and the loader module makes sure the first allocation is the big
+          # one so a single bridge covers the whole trustlet.
+          new_pool = ("\tpool_config.initial_size = 0;\n"
+                      "\tpool_config.policy = QCOM_TZMEM_POLICY_ON_DEMAND;\n"
+                      "\tpool_config.max_size = SZ_32M;\n")
 
-          if "pool_config.max_size = SZ_16M;" in src:
-              print("qcom_scm.c: pool already enlarged")
+          if "pool_config.max_size = SZ_32M;" in src:
+              print("qcom_scm.c: pool ceiling already raised")
           else:
               if old_pool not in src:
                   raise SystemExit("pool config snippet not found in qcom_scm.c")
               src = src.replace(old_pool, new_pool)
+          src = src.replace("\tpool_config.max_size = SZ_16M;\n",
+                            "\tpool_config.max_size = SZ_32M;\n")
+          src = src.replace("\tpool_config.initial_size = SZ_16M;\n",
+                            "\tpool_config.initial_size = 0;\n")
+          src = src.replace("\tpool_config.policy = QCOM_TZMEM_POLICY_STATIC;\n",
+                            "\tpool_config.policy = QCOM_TZMEM_POLICY_ON_DEMAND;\n")
 
           old_fail = ("\tscm->mempool = devm_qcom_tzmem_pool_new(scm->dev, &pool_config);\n"
                       "\tif (IS_ERR(scm->mempool))\n"

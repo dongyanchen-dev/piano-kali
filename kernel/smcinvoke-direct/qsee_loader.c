@@ -117,18 +117,6 @@ static int do_start(size_t img_len, phys_addr_t pa, u32 *app_id)
 
 static int __init qsee_loader_init(void)
 {
-	/*
-	 * The secure world only accepts ONE SHM bridge, so the pool must be
-	 * created with its whole area up front (STATIC, one bridge) instead of
-	 * growing on demand (each growth would create a second bridge and fail
-	 * with -EBUSY).
-	 */
-	struct qcom_tzmem_pool_config cfg = {
-		.initial_size = POOL_MAX_SIZE,
-		.policy = QCOM_TZMEM_POLICY_STATIC,
-		.increment = 0,
-		.max_size = POOL_MAX_SIZE,
-	};
 	struct file *f;
 	void *buf;
 	phys_addr_t pa;
@@ -141,31 +129,18 @@ static int __init qsee_loader_init(void)
 		app_name, img_path, mdt_len);
 
 	/*
-	 * Prefer the pool the SCM driver already owns: the CI patch reserves
-	 * its whole 16 MiB area at probe time, so it is the only one that can
-	 * ever get the single SHM bridge the secure world accepts.  A private
-	 * pool is only a fallback (it will usually fail with -EBUSY at bridge
-	 * creation, or -ENOMEM once memory is fragmented).
+	 * Use the pool the SCM driver already owns.  The CI patch only raises
+	 * its ceiling (SZ_256K -> SZ_32M); the area - and therefore the single
+	 * SHM bridge the secure world accepts - is created by the very first
+	 * allocation, which must be the image below, never a small one.
 	 */
 	pool = qcom_scm_get_tzmem_pool();
 	if (!pool) {
-		pr_warn("qsee_loader: no SCM pool, creating a private one\n");
-		pool = qcom_tzmem_pool_new(&cfg);
-		if (IS_ERR(pool)) {
-			pr_err("qsee_loader: pool_new failed (%ld)\n",
-			       PTR_ERR(pool));
-			return PTR_ERR(pool);
-		}
+		pr_err("qsee_loader: SCM tzmem pool unavailable\n");
+		return -ENODEV;
 	}
 
-	/* 1. is it already in the TEE? */
-	if (!do_lookup(&app_id)) {
-		pr_info("qsee_loader: app already loaded, id=%u\n", app_id);
-		return 0;
-	}
-	pr_info("qsee_loader: not loaded, loading image\n");
-
-	/* 2. read the split trustlet */
+	/* 1. read the split trustlet */
 	f = filp_open(img_path, O_RDONLY, 0);
 	if (IS_ERR(f)) {
 		pr_err("qsee_loader: cannot open %s (%ld)\n", img_path, PTR_ERR(f));
@@ -178,10 +153,16 @@ static int __init qsee_loader_init(void)
 		return -EINVAL;
 	}
 
-	/* 3. TEE-visible memory from our own (larger) pool */
+	/*
+	 * 2. Allocate the image before anything else touches this pool.  The
+	 * secure world accepts a single SHM bridge and tzmem picks the area
+	 * size on the very first allocation - so that allocation has to be the
+	 * big one, otherwise the bridge ends up too small for the trustlet.
+	 */
 	buf = qcom_tzmem_alloc(pool, size, GFP_KERNEL);
 	if (!buf) {
-		pr_err("qsee_loader: tzmem_alloc(%lld) failed\n", size);
+		pr_err("qsee_loader: tzmem_alloc(%lld) failed (is the SCM pool still capped at 256K?)\n",
+		       size);
 		fput(f);
 		return -ENOMEM;
 	}
@@ -196,6 +177,14 @@ static int __init qsee_loader_init(void)
 		qcom_tzmem_free(buf);
 		return -EIO;
 	}
+
+	/* 3. is it already in the TEE? (served from the area above) */
+	if (!do_lookup(&app_id)) {
+		pr_info("qsee_loader: app already loaded, id=%u\n", app_id);
+		qcom_tzmem_free(buf);
+		return 0;
+	}
+	pr_info("qsee_loader: not loaded, handing the image to the TEE\n");
 
 	/* 4. hand it to the TEE */
 	ret = do_start(size, pa, &app_id);
@@ -218,8 +207,7 @@ static int __init qsee_loader_init(void)
 
 static void __exit qsee_loader_exit(void)
 {
-	if (!IS_ERR_OR_NULL(pool))
-		qcom_tzmem_pool_free(pool);
+	/* the pool belongs to qcom_scm - never free it here */
 	pr_info("qsee_loader: unloaded\n");
 }
 
