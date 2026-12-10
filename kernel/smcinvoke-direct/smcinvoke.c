@@ -189,6 +189,10 @@ struct smcinvoke_server_info {
 #define SMCINVOKE_CB_RSP_FNID			0x72000601UL
 #define SMCINVOKE_CB_RSP_ARGINFO		0x22UL	/* 2 args: BUF_RW, VAL */
 
+/* defined below; the callback marshaller needs it earlier */
+static int get_tzhandle_from_uhandle(int32_t uhandle, int32_t cb_server_fd,
+				     uint32_t *tzhandle);
+
 #define TZHANDLE_GET_SERVER(h)	((u16)((h) & 0xFFFF))
 #define TZHANDLE_GET_OBJID(h)	(((h) >> 16) & 0x7FFF)
 
