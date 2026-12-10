@@ -14,7 +14,7 @@ on:
     inputs:
       module:
         description: 'Module source file name (in kernel/smcinvoke-direct)'
-        default: 'qsee_loader.c'
+        default: 'smcinvoke.c'
 
 concurrency:
   group: module-${{ github.ref }}
