@@ -36,6 +36,8 @@
 #define TZ_APP_START_ID		0x72000101UL
 #define TZ_APP_SHUTDOWN_ID	0x72000102UL
 #define TZ_APP_LOOKUP_ID	0x72000103UL
+/* TZ_OWNER_SIP(2) + TZ_SVC_INFO(6) + 3, fast-call bit -> 0x42000603 */
+#define TZ_INFO_VERSION_ID	0x42000603UL
 
 /* nargs in bits 3:0, 2 bits per arg from bit 4 (00 VAL, 01 RO, 10 RW) */
 #define ARGINFO_2_RW_VAL	(2u | (2u << 4) | (0u << 6))
@@ -57,6 +59,15 @@ MODULE_PARM_DESC(img_path, "concatenated <name>.mdt + b00..b0N trustlet image");
 static ulong mdt_len = 5120;
 module_param(mdt_len, ulong, 0444);
 MODULE_PARM_DESC(mdt_len, "size of the .mdt header segment");
+
+/*
+ * Each mistaken APP_START leaves the secure world wedged (even APP_LOOKUP
+ * starts failing), so by default issue exactly one attempt with mdt_len.
+ * sweep=1 walks the parameter space, which needs a reboot afterwards.
+ */
+static int sweep;
+module_param(sweep, int, 0444);
+MODULE_PARM_DESC(sweep, "try every mdt/img combination (wedges the TEE)");
 
 static struct qcom_tzmem_pool *pool;
 
@@ -104,14 +115,16 @@ static int do_start(size_t img_len, phys_addr_t pa, u32 *app_id)
 
 	/* the .mdt header size, then the usual suspects */
 	mdt_choices[nmdt++] = mdt_len;
-	if (mdt_len != 5120)
-		mdt_choices[nmdt++] = 5120;
-	if (mdt_len != 568)
-		mdt_choices[nmdt++] = 568;
-	if (mdt_len != 4096)
-		mdt_choices[nmdt++] = 4096;
+	if (sweep) {
+		if (mdt_len != 5120)
+			mdt_choices[nmdt++] = 5120;
+		if (mdt_len != 568)
+			mdt_choices[nmdt++] = 568;
+		if (mdt_len != 4096)
+			mdt_choices[nmdt++] = 4096;
+	}
 
-	for (ai = 0; ai < 2; ai++) {
+	for (ai = 0; ai < (sweep ? 2 : 1); ai++) {
 		for (mi = 0; mi < nmdt; mi++) {
 			unsigned long mdt = mdt_choices[mi];
 			size_t len = len_choices[ai];
@@ -143,6 +156,23 @@ static int do_start(size_t img_len, phys_addr_t pa, u32 *app_id)
 	return -EIO;
 }
 
+static int do_version_probe(void)
+{
+	struct arm_smccc_res res;
+	unsigned long feature;
+
+	/* Calibration: this SMC is known to succeed and returns a version in
+	 * ret[0], which pins down what each register means. */
+	for (feature = 0; feature < 2; feature++) {
+		memset(&res, 0, sizeof(res));
+		arm_smccc_smc(TZ_INFO_VERSION_ID, 1, feature, 0, 0, 0, 0, 0, &res);
+		pr_info("qsee_loader: VERSION f=%lu -> a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+			feature, (unsigned long)res.a0, (unsigned long)res.a1,
+			(unsigned long)res.a2, (unsigned long)res.a3);
+	}
+	return 0;
+}
+
 static int __init qsee_loader_init(void)
 {
 	struct file *f;
@@ -155,6 +185,8 @@ static int __init qsee_loader_init(void)
 
 	pr_info("qsee_loader: app=%s image=%s mdt_len=%lu\n",
 		app_name, img_path, mdt_len);
+
+	do_version_probe();
 
 	/*
 	 * Use the pool the SCM driver already owns.  The CI patch only raises
