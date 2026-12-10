@@ -171,6 +171,7 @@ struct smcinvoke_cb_txn {
 };
 
 struct smcinvoke_server_info {
+	struct list_head node;
 	u16 server_id;
 	size_t cb_buf_size;
 	u32 next_txn_id;
@@ -253,7 +254,19 @@ extern struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void);
 /* ------------------------------------------------------------------ */
 
 static DEFINE_MUTEX(g_smcinvoke_lock);
-static struct smcinvoke_server_info *g_server_info;
+static LIST_HEAD(g_servers);
+static u16 g_next_server_id = 1;
+
+/* Caller must hold g_smcinvoke_lock. */
+static struct smcinvoke_server_info *find_server_locked(u16 id)
+{
+	struct smcinvoke_server_info *s;
+
+	list_for_each_entry(s, &g_servers, node)
+		if (s->server_id == id)
+			return s;
+	return NULL;
+}
 
 static const struct file_operations g_smcinvoke_fops;
 
@@ -415,8 +428,8 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 	INIT_LIST_HEAD(&txn->node);
 
 	mutex_lock(&g_smcinvoke_lock);
-	srv = g_server_info;
-	if (!srv || srv->server_id != server_id) {
+	srv = find_server_locked(server_id);
+	if (!srv) {
 		mutex_unlock(&g_smcinvoke_lock);
 		pr_err("no server for id %u\n", server_id);
 		req->result = OBJECT_ERROR_DEFUNCT;
@@ -942,16 +955,15 @@ static long process_server_req(struct file *filp, unsigned int cmd,
 	init_waitqueue_head(&server_info->rsp_wq);
 
 	mutex_lock(&g_smcinvoke_lock);
-	server_info->server_id = 1;
-	g_server_info = server_info;
+	server_info->server_id = g_next_server_id++;
+	list_add_tail(&server_info->node, &g_servers);
 	mutex_unlock(&g_smcinvoke_lock);
 
 	ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_SERVER,
 			     server_info->server_id, &server_fd);
 	if (ret) {
 		mutex_lock(&g_smcinvoke_lock);
-		if (g_server_info == server_info)
-			g_server_info = NULL;
+		list_del(&server_info->node);
 		mutex_unlock(&g_smcinvoke_lock);
 		kfree(server_info);
 		return ret;
@@ -994,8 +1006,8 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 	}
 
 	mutex_lock(&g_smcinvoke_lock);
-	srv = g_server_info;
-	if (!srv || srv->server_id != server_obj->server_id) {
+	srv = find_server_locked(server_obj->server_id);
+	if (!srv) {
 		mutex_unlock(&g_smcinvoke_lock);
 		return -EINVAL;
 	}
