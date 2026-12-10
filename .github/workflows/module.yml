@@ -58,7 +58,7 @@ jobs:
       - name: Build module
         run: |
           MOD="${{ github.event.inputs.module }}"
-          MOD="${MOD:-qsee_loader.c}"
+          MOD="${MOD:-smcinvoke.c}"
           K="${{ runner.temp }}/ktree"
           OUT="$GITHUB_WORKSPACE/out"
           mkdir -p "$OUT"
