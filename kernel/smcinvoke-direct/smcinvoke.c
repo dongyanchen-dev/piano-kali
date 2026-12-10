@@ -451,9 +451,32 @@ static bool is_remote_obj(int32_t uhandle, struct smcinvoke_file_data **tzobj)
 	return ret;
 }
 
-static int get_tzhandle_from_uhandle(int32_t uhandle, uint32_t *tzhandle)
+/* A server object: the file the CB objects of that server belong to. */
+static bool is_tz_server(int32_t uhandle, struct smcinvoke_file_data **srvobj)
+{
+	struct fd f = fdget(uhandle);
+	struct file *file = fd_file(f);
+	struct smcinvoke_file_data *cxt = NULL;
+	bool ret = false;
+
+	if (file && file->f_op == &g_smcinvoke_fops) {
+		cxt = file->private_data;
+		if (cxt && cxt->context_type == SMCINVOKE_OBJ_TYPE_SERVER) {
+			*srvobj = cxt;
+			ret = true;
+		}
+	}
+	fdput(f);
+	return ret;
+}
+
+static int get_tzhandle_from_uhandle(int32_t uhandle, int32_t cb_server_fd,
+				     uint32_t *tzhandle)
 {
 	struct smcinvoke_file_data *tzobj = NULL;
+	struct smcinvoke_file_data *srvobj = NULL;
+	u32 server_id;
+	int32_t obj_id;
 
 	if (UHANDLE_IS_NULL(uhandle)) {
 		*tzhandle = SMCINVOKE_TZ_OBJ_NULL;
@@ -465,8 +488,21 @@ static int get_tzhandle_from_uhandle(int32_t uhandle, uint32_t *tzhandle)
 		return 0;
 	}
 
-	/* CB objects need the pending-cbobj machinery, which this trimmed
-	 * driver does not implement yet. */
+	/*
+	 * Callback object: userspace encodes it as -2 - obj_id with the owning
+	 * server passed in cb_server_fd.  TZ wants
+	 * ((0x8000 | obj_id) << 16) | server_id.
+	 */
+	if (uhandle < SMCINVOKE_USERSPACE_OBJ_NULL && cb_server_fd >= 0 &&
+	    is_tz_server(cb_server_fd, &srvobj)) {
+		obj_id = -2 - uhandle;
+		if (obj_id < 0 || obj_id > 0x7FFF)
+			return -EBADF;
+		server_id = srvobj->server_id & 0xFFFF;
+		*tzhandle = ((0x8000u | (u32)obj_id) << 16) | server_id;
+		return 0;
+	}
+
 	return -EBADF;
 }
 
@@ -549,7 +585,9 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 	     OBJECT_COUNTS_NUM_OI(req->counts); i++) {
 		u32 tzh = 0;
 
-		ret = get_tzhandle_from_uhandle(args_buf[i].o.fd, &tzh);
+		ret = get_tzhandle_from_uhandle(args_buf[i].o.fd,
+						 args_buf[i].o.cb_server_fd,
+						 &tzh);
 		if (ret) {
 			pr_err("bad input object fd %lld\n",
 			       (long long)args_buf[i].o.fd);
