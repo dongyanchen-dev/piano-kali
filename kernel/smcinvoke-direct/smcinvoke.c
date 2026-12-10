@@ -557,7 +557,20 @@ static int tzcb_to_user(const struct smcinvoke_tzcb_req *req, size_t req_len,
 				a.b.size = sz;
 				off += sz;
 			} else {
-				a.o.fd = tz[i].handle;
+				/*
+				 * Object in: hand userspace the same encoding it
+				 * used on the way in.  A local callback object is
+				 * -2 - objid; anything else would need an fd that
+				 * this trimmed driver does not track.
+				 */
+				s32 h = tz[i].handle;
+
+				if (h & 0x80000000)
+					a.o.fd = -2 - (s64)TZHANDLE_GET_OBJID(h);
+				else
+					a.o.fd = h;
+				a.o.cb_server_fd = -1;
+				a.o.reserved = -1;
 			}
 			if (copy_to_user((void __user *)(uintptr_t)(ubuf + i * sizeof(a)),
 					 &a, sizeof(a)))
