@@ -46,17 +46,17 @@
 /* Exported by qcom_scm.c through a CI patch, not declared in any header. */
 extern struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void);
 
-static char *app_name = "fingerpr_ann";
+static char *app_name = "gfus_v1";
 module_param(app_name, charp, 0444);
 MODULE_PARM_DESC(app_name, "TA name for APP_LOOKUP");
 
-static char *img_path = "/lib/firmware/goodix/fingerpr_ann.img";
+static char *img_path = "/lib/firmware/goodix/gfus_v1.img";
 module_param(img_path, charp, 0444);
-MODULE_PARM_DESC(img_path, "concatenated b00..b0N trustlet image");
+MODULE_PARM_DESC(img_path, "concatenated <name>.mdt + b00..b0N trustlet image");
 
-static ulong mdt_len = 568;
+static ulong mdt_len = 5120;
 module_param(mdt_len, ulong, 0444);
-MODULE_PARM_DESC(mdt_len, "size of the b00 header segment");
+MODULE_PARM_DESC(mdt_len, "size of the .mdt header segment");
 
 static struct qcom_tzmem_pool *pool;
 
@@ -97,13 +97,22 @@ static int do_lookup(u32 *app_id)
 static int do_start(size_t img_len, phys_addr_t pa, u32 *app_id)
 {
 	struct arm_smccc_res res;
-	static const unsigned long mdt_choices[] = { 568, 4096 };
-	static const int align_choices[] = { 0, 1 };
+	unsigned long mdt_choices[4];
 	size_t len_choices[2] = { img_len, PAGE_ALIGN(img_len) };
 	int mi, ai, retry;
+	int nmdt = 0;
+
+	/* the .mdt header size, then the usual suspects */
+	mdt_choices[nmdt++] = mdt_len;
+	if (mdt_len != 5120)
+		mdt_choices[nmdt++] = 5120;
+	if (mdt_len != 568)
+		mdt_choices[nmdt++] = 568;
+	if (mdt_len != 4096)
+		mdt_choices[nmdt++] = 4096;
 
 	for (ai = 0; ai < 2; ai++) {
-		for (mi = 0; mi < 2; mi++) {
+		for (mi = 0; mi < nmdt; mi++) {
 			unsigned long mdt = mdt_choices[mi];
 			size_t len = len_choices[ai];
 
@@ -175,15 +184,24 @@ static int __init qsee_loader_init(void)
 	/*
 	 * 2. Allocate the image before anything else touches this pool.  The
 	 * secure world accepts a single SHM bridge and tzmem picks the area
-	 * size on the very first allocation - so that allocation has to be the
-	 * big one, otherwise the bridge ends up too small for the trustlet.
+	 * size on the very first allocation - so ask for a generous 16 MiB up
+	 * front, otherwise a later image that is even slightly bigger than the
+	 * first one cannot be placed without another reboot.
 	 */
-	buf = qcom_tzmem_alloc(pool, size, GFP_KERNEL);
-	if (!buf) {
-		pr_err("qsee_loader: tzmem_alloc(%lld) failed (is the SCM pool still capped at 256K?)\n",
-		       size);
-		fput(f);
-		return -ENOMEM;
+	{
+		size_t alloc = PAGE_ALIGN(size);
+
+		if (alloc < (size_t)SZ_16M)
+			alloc = SZ_16M;
+		buf = qcom_tzmem_alloc(pool, alloc, GFP_KERNEL);
+		if (!buf) {
+			pr_err("qsee_loader: tzmem_alloc(%zu) failed (is the SCM pool still capped at 256K?)\n",
+			       alloc);
+			fput(f);
+			return -ENOMEM;
+		}
+		pr_info("qsee_loader: pool area %zu bytes, image %lld bytes\n",
+			alloc, size);
 	}
 	pa = qcom_tzmem_to_phys(buf);
 	pr_info("qsee_loader: image buffer phys=0x%llx size=%lld\n",
