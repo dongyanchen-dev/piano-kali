@@ -1425,6 +1425,24 @@ static int smcinvoke_release(struct inode *nodp, struct file *filp)
 	if (!file_data)
 		return 0;
 
+	/*
+	 * Objects TZ handed this file must go back before the early returns
+	 * below - the main device file *is* the root object, so it would
+	 * otherwise skip every cleanup step.
+	 */
+	if (file_data->nobjs &&
+	    !smcinvoke_alloc_shm(&in_shm, SMCINVOKE_TZ_MIN_BUF_SIZE) &&
+	    !smcinvoke_alloc_shm(&out_shm, SMCINVOKE_TZ_MIN_BUF_SIZE)) {
+		u32 k;
+
+		for (k = 0; k < file_data->nobjs; k++)
+			smcinvoke_release_tz_object(&in_shm, &out_shm,
+						    file_data->objs[k]);
+		smcinvoke_free_shm(&out_shm);
+		smcinvoke_free_shm(&in_shm);
+		pr_info("released %u tz objects on close\n", file_data->nobjs);
+	}
+
 	/* Root object is indestructible */
 	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
 	    file_data->tzhandle == SMCINVOKE_TZ_ROOT_OBJ)
@@ -1456,22 +1474,6 @@ static int smcinvoke_release(struct inode *nodp, struct file *filp)
 	}
 
 	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ) {
-		u32 k;
-
-		/* give back every object TZ handed us through this file */
-		if (file_data->nobjs &&
-		    !smcinvoke_alloc_shm(&in_shm, SMCINVOKE_TZ_MIN_BUF_SIZE) &&
-		    !smcinvoke_alloc_shm(&out_shm, SMCINVOKE_TZ_MIN_BUF_SIZE)) {
-			for (k = 0; k < file_data->nobjs; k++)
-				smcinvoke_release_tz_object(&in_shm, &out_shm,
-							    file_data->objs[k]);
-			smcinvoke_free_shm(&out_shm);
-			smcinvoke_free_shm(&in_shm);
-			pr_info("released %u tz objects on close\n",
-				file_data->nobjs);
-			goto out;
-		}
-
 		if (smcinvoke_alloc_shm(&in_shm, SMCINVOKE_TZ_MIN_BUF_SIZE))
 			goto out;
 
