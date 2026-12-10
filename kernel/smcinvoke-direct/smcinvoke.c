@@ -160,6 +160,14 @@ struct smcinvoke_file_data {
 		u32 tzhandle;
 		u16 server_id;
 	};
+	/*
+	 * Handles TZ handed back through object-out arguments.  Userspace never
+	 * releases them, so the secure side keeps the objects alive and its heap
+	 * runs dry after a couple of runs.  Remember them here and hand them
+	 * back when the file is closed.
+	 */
+	u32 objs[16];
+	u32 nobjs;
 };
 
 #define CB_TXN_QUEUED	0
@@ -993,7 +1001,8 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 
 static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
 				  const struct smcinvoke_cmd_req *req,
-				  union smcinvoke_arg *args_buf)
+				  union smcinvoke_arg *args_buf,
+				  struct smcinvoke_file_data *owner)
 {
 	int i = 0, ret = -EINVAL;
 	union smcinvoke_tz_args *tz_args;
@@ -1038,6 +1047,10 @@ static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
 				     (u32)tz_args->handle, &fd);
 		if (ret)
 			return ret;
+
+		/* remember it so the handle goes back to TZ on close */
+		if (owner && owner->nobjs < ARRAY_SIZE(owner->objs))
+			owner->objs[owner->nobjs++] = (u32)tz_args->handle;
 
 		args_buf[i].o.fd = fd;
 		tz_args++;
@@ -1136,7 +1149,7 @@ static long process_invoke_req(struct file *filp, unsigned int cmd,
 	/* if invoke op resulted in an err, no need to marshal out */
 	if (!req.result) {
 		ret = marshal_out_invoke_req(out_msg, out_shm.size,
-					     &req, args_buf);
+					     &req, args_buf, tzobj);
 		if (ret)
 			goto out;
 
@@ -1453,6 +1466,22 @@ static int smcinvoke_release(struct inode *nodp, struct file *filp)
 	}
 
 	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ) {
+		u32 k;
+
+		/* give back every object TZ handed us through this file */
+		if (file_data->nobjs &&
+		    !smcinvoke_alloc_shm(&in_shm, SMCINVOKE_TZ_MIN_BUF_SIZE) &&
+		    !smcinvoke_alloc_shm(&out_shm, SMCINVOKE_TZ_MIN_BUF_SIZE)) {
+			for (k = 0; k < file_data->nobjs; k++)
+				smcinvoke_release_tz_object(&in_shm, &out_shm,
+							    file_data->objs[k]);
+			smcinvoke_free_shm(&out_shm);
+			smcinvoke_free_shm(&in_shm);
+			pr_info("released %u tz objects on close\n",
+				file_data->nobjs);
+			goto out;
+		}
+
 		if (smcinvoke_alloc_shm(&in_shm, SMCINVOKE_TZ_MIN_BUF_SIZE))
 			goto out;
 
