@@ -531,8 +531,23 @@ static int tzcb_to_user(const struct smcinvoke_tzcb_req *req, size_t req_len,
 
 			if (i < OBJECT_COUNTS_INDEX_OO(req->hdr.counts)) {
 				off = tzcb_align(off);
-				if (off + sz > ulen)
+				/*
+				 * TZ may ask for more room than the caller offered
+				 * once the argument table is accounted for.  Hand
+				 * out what is left instead of dropping the whole
+				 * request - the library reports the short length
+				 * back to TZ, which is better than a 5 s timeout.
+				 */
+				if (off >= ulen) {
+					pr_warn_ratelimited("cb: no room for buffer %u (off %zu ulen %u)\n",
+							    i, off, ulen);
 					return -EINVAL;
+				}
+				if (sz > ulen - off) {
+					pr_warn_ratelimited("cb: clamping buffer %u from %zu to %zu\n",
+							    i, sz, ulen - off);
+					sz = ulen - off;
+				}
 				a.b.addr = ubuf + off;
 				a.b.size = sz;
 				off += sz;
