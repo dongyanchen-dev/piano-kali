@@ -180,17 +180,6 @@ struct smcinvoke_server_info {
 	bool defunct;
 };
 
-/* Inbound request from TZ to a userspace callback object. */
-struct smcinvoke_tzcb_req {
-	s32 result;
-	struct {
-		u32 tzhandle;
-		u32 op;
-		u32 counts;
-	} hdr;
-	union smcinvoke_tz_args args[];
-};
-
 #define SMCINVOKE_RESULT_INBOUND_REQ_NEEDED	3
 #define SMCINVOKE_CB_RSP_FNID			0x72000601UL
 #define SMCINVOKE_CB_RSP_ARGINFO		0x22UL	/* 2 args: BUF_RW, VAL */
@@ -216,6 +205,17 @@ struct smcinvoke_buf_hdr {
 union smcinvoke_tz_args {
 	struct smcinvoke_buf_hdr b;
 	s32 handle;
+};
+
+/* Inbound request from TZ to a userspace callback object. */
+struct smcinvoke_tzcb_req {
+	s32 result;
+	struct {
+		u32 tzhandle;
+		u32 op;
+		u32 counts;
+	} hdr;
+	union smcinvoke_tz_args args[];
 };
 
 struct smcinvoke_msg_hdr {
