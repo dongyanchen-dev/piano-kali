@@ -1196,6 +1196,14 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 			memset(&user_args, 0, sizeof(user_args));
 			user_args.argsize = argsize;
 			user_args.txn_id = txn->txn_id;
+			/*
+			 * Userspace identifies the target object with the same
+			 * handle it used on the way in: -2 - objid for a local
+			 * callback object.  Leaving this at 0 makes the library
+			 * answer OBJECT_ERROR_BADOBJ.
+			 */
+			user_args.cbobj_id =
+				-2 - (s64)TZHANDLE_GET_OBJID(r->hdr.tzhandle);
 			user_args.result = r->result;
 			user_args.op = r->hdr.op;
 			user_args.counts = r->hdr.counts;
