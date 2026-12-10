@@ -96,21 +96,39 @@ static int do_lookup(u32 *app_id)
 static int do_start(size_t img_len, phys_addr_t pa, u32 *app_id)
 {
 	struct arm_smccc_res res;
-	int retry;
+	static const unsigned long mdt_choices[] = { 568, 4096 };
+	static const int align_choices[] = { 0, 1 };
+	size_t len_choices[2] = { img_len, PAGE_ALIGN(img_len) };
+	int mi, ai, retry;
 
-	for (retry = 0; retry < 20; retry++) {
-		memset(&res, 0, sizeof(res));
-		arm_smccc_smc(TZ_APP_START_ID, ARGINFO_3_VAL,
-			      mdt_len, img_len, pa, 0, 0, 0, &res);
-		if ((s32)res.a0 != -EBUSY)
-			break;
-		msleep(30);
-	}
-	show("APP_START", &res);
+	for (ai = 0; ai < 2; ai++) {
+		for (mi = 0; mi < 2; mi++) {
+			unsigned long mdt = mdt_choices[mi];
+			size_t len = len_choices[ai];
 
-	if ((s32)res.a1 == 0 && (u32)res.a2 == 0xEE01) {
-		*app_id = (u32)res.a3;
-		return 0;
+			for (retry = 0; retry < 5; retry++) {
+				memset(&res, 0, sizeof(res));
+				arm_smccc_smc(TZ_APP_START_ID, ARGINFO_3_VAL,
+					      mdt, len, pa, 0, 0, 0, &res);
+				if ((s32)res.a0 != -EBUSY)
+					break;
+				msleep(30);
+			}
+			pr_info("qsee_loader: APP_START mdt=%lu img=%zu -> a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
+				mdt, len, (unsigned long)res.a0,
+				(unsigned long)res.a1, (unsigned long)res.a2,
+				(unsigned long)res.a3);
+
+			if ((s32)res.a1 == 0 && (u32)res.a2 == 0xEE01) {
+				*app_id = (u32)res.a3;
+				return 0;
+			}
+			if ((u32)res.a1 == 0) {
+				/* the TEE accepted it without an app id reply;
+				 * verify with a lookup instead of retrying */
+				return 0;
+			}
+		}
 	}
 	return -EIO;
 }
