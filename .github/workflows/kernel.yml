@@ -418,6 +418,56 @@ jobs:
                  "CONFIG_EROFS_FS_ZIP_LZMA=y\n"
                  "CONFIG_EROFS_FS_ZIP_DEFLATE=y\n"
                  "CONFIG_EROFS_FS_ZIP_ZSTD=y\n")
+
+          # General-purpose filesystem coverage: Android dynamic partitions
+          # (EROFS), removable media and disk images on the desktop side.
+          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_F2FS_FS",
+                 "CONFIG_F2FS_FS=y\n"
+                 "CONFIG_F2FS_FS_COMPRESSION=y\n"
+                 "CONFIG_F2FS_FS_LZ4=y\n"
+                 "CONFIG_F2FS_FS_LZ4HC=y\n"
+                 "CONFIG_F2FS_FS_ZSTD=y\n"
+                 "CONFIG_F2FS_FS_LZO=y\n"
+                 "CONFIG_F2FS_FS_LZORLE=y\n"
+                 "CONFIG_F2FS_FS_ENCRYPTION=y\n"
+                 "CONFIG_F2FS_FS_VERITY=y\n")
+
+          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_EXFAT_FS",
+                 "CONFIG_EXFAT_FS=y\n"
+                 "CONFIG_EXFAT_DEFAULT_IOCHARSET=\"utf8\"\n"
+                 "CONFIG_NTFS3_FS=y\n"
+                 "CONFIG_NTFS3_LZX_XPRESS=y\n"
+                 "CONFIG_NTFS3_FS_POSIX_ACL=y\n"
+                 "CONFIG_FAT_FS=y\n"
+                 "CONFIG_VFAT_FS=y\n"
+                 "CONFIG_MSDOS_FS=y\n"
+                 "CONFIG_NLS_CODEPAGE_437=y\n"
+                 "CONFIG_NLS_ISO8859_1=y\n"
+                 "CONFIG_NLS_UTF8=y\n")
+
+          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_SQUASHFS",
+                 "CONFIG_SQUASHFS=y\n"
+                 "CONFIG_SQUASHFS_FILE_CACHE=y\n"
+                 "CONFIG_SQUASHFS_DECOMP_MULTI=y\n"
+                 "CONFIG_SQUASHFS_XZ=y\n"
+                 "CONFIG_SQUASHFS_LZ4=y\n"
+                 "CONFIG_SQUASHFS_LZO=y\n"
+                 "CONFIG_SQUASHFS_ZSTD=y\n"
+                 "CONFIG_SQUASHFS_XATTR=y\n"
+                 "CONFIG_ISO9660_FS=y\n"
+                 "CONFIG_JOLIET=y\n"
+                 "CONFIG_ZISOFS=y\n"
+                 "CONFIG_UDF_FS=y\n"
+                 "CONFIG_CRAMFS=y\n"
+                 "CONFIG_ROMFS_FS=y\n"
+                 "CONFIG_OVERLAY_FS=y\n")
+
+          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_XFS_FS",
+                 "CONFIG_XFS_FS=y\n"
+                 "CONFIG_BTRFS_FS=y\n"
+                 "CONFIG_BTRFS_FS_POSIX_ACL=y\n"
+                 "CONFIG_9P_FS=y\n"
+                 "CONFIG_NET_9P=y\n")
           PYEOF
 
       - name: Patch the GPU chip id reported to userspace
