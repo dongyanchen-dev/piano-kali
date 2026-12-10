@@ -1158,11 +1158,27 @@ static int smcinvoke_release(struct inode *nodp, struct file *filp)
 		goto out;
 
 	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_SERVER) {
+		struct smcinvoke_server_info *srv;
+
 		mutex_lock(&g_smcinvoke_lock);
-		if (g_server_info &&
-		    g_server_info->server_id == file_data->server_id)
-			g_server_info = NULL;
+		srv = find_server_locked(file_data->server_id);
+		if (srv) {
+			srv->defunct = true;
+			list_del(&srv->node);
+			wake_up_interruptible_all(&srv->req_wq);
+			wake_up_interruptible_all(&srv->rsp_wq);
+		}
 		mutex_unlock(&g_smcinvoke_lock);
+		if (srv) {
+			struct smcinvoke_cb_txn *t, *n;
+
+			list_for_each_entry_safe(t, n, &srv->reqs, node) {
+				list_del(&t->node);
+				kfree(t->req);
+				kfree(t);
+			}
+			kfree(srv);
+		}
 		goto out;
 	}
 
@@ -1225,8 +1241,14 @@ static void smcinvoke_exit(void)
 {
 	misc_deregister(&smcinvoke_misc);
 	mutex_lock(&g_smcinvoke_lock);
-	kfree(g_server_info);
-	g_server_info = NULL;
+	while (!list_empty(&g_servers)) {
+		struct smcinvoke_server_info *srv;
+
+		srv = list_first_entry(&g_servers,
+				       struct smcinvoke_server_info, node);
+		list_del(&srv->node);
+		kfree(srv);
+	}
 	mutex_unlock(&g_smcinvoke_lock);
 }
 
