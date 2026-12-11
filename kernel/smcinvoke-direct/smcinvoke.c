@@ -711,12 +711,12 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
 	}
 
-	pr_info("smc id=0x%lx arginfo=0x%lx in=0x%llx/%zu out=0x%llx/%zu -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
+	pr_info("smc id=0x%lx arginfo=0x%lx in=0x%llx/%zu out=0x%llx/%zu -> a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
 		smc_fnid, smc_arginfo,
 		(u64)in_shm->paddr, in_shm->size,
 		(u64)out_shm->paddr, out_shm->size,
 		(unsigned long)res.a0, (unsigned long)res.a1,
-		(unsigned long)res.a2);
+		(unsigned long)res.a2, (unsigned long)res.a3);
 
 	print_hex_dump(KERN_INFO, "smcinvoke in:  ", DUMP_PREFIX_OFFSET,
 		       16, 1, in_shm->vaddr, 128, false);
@@ -748,9 +748,9 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		memset(&res, 0, sizeof(res));
 		arm_smccc_smc(cb_rsp_fnid, SMCINVOKE_CB_RSP_ARGINFO,
 			      out_shm->paddr, out_shm->size, 0, 0, 0, 0, &res);
-		pr_info("cb rsp -> a0=0x%lx a1=0x%lx a2=0x%lx\n",
+		pr_info("cb rsp -> a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
 			(unsigned long)res.a0, (unsigned long)res.a1,
-			(unsigned long)res.a2);
+			(unsigned long)res.a2, (unsigned long)res.a3);
 
 		if (response_type)
 			*response_type = res.a1;
