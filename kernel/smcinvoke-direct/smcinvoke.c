@@ -703,11 +703,12 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			      in_shm->paddr, in_shm->size,
 			      out_shm->paddr, out_shm->size, 0, 0, &res);
 
-		if ((s32)res.a0 != -EBUSY)
+		if ((s32)res.a0 != 2 && (s32)res.a0 != 1)
 			break;
 
-		pr_warn_ratelimited("secure side busy, retry %d/%d\n",
-				    retry + 1, SMCINVOKE_SCM_EBUSY_MAX_RETRY);
+		pr_warn_ratelimited("secure side busy (a0=%d), retry %d/%d\n",
+				    (s32)res.a0, retry + 1,
+				    SMCINVOKE_SCM_EBUSY_MAX_RETRY);
 		msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
 	}
 
