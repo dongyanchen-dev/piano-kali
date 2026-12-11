@@ -979,8 +979,10 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 	     OBJECT_COUNTS_NUM_OI(req->counts); i++) {
 		u32 tzh = 0;
 
-		pr_info("oi[%d]: fd=%d cb_srv=%d\n", i,
-			args_buf[i].o.fd, args_buf[i].o.cb_server_fd);
+		pr_info("oi[%d]: fd=%d cb_srv=%d hdr=%zu tzoff=%zu\n", i,
+			args_buf[i].o.fd, args_buf[i].o.cb_server_fd,
+			sizeof(struct smcinvoke_msg_hdr),
+			(size_t)((u8 *)&tz_args[i] - buf));
 		ret = get_tzhandle_from_uhandle(args_buf[i].o.fd,
 						 args_buf[i].o.cb_server_fd,
 						 &tzh);
@@ -992,13 +994,20 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 		/* the whole 8-byte slot must be written: TZ reads handle+size */
 		tz_args[i].b.offset = (u32)tzh;
 		tz_args[i].b.size = 0;
+		pr_info("oi[%d]: ret=%d tzh=0x%x slot=%u/%u\n", i, ret, tzh,
+			tz_args[i].b.offset, tz_args[i].b.size);
 	}
 
 	/* OO: tz handle of the output object (TZ fills, driver wraps in fd) */
 	for (i = OBJECT_COUNTS_INDEX_OO(req->counts);
 	     i < OBJECT_COUNTS_INDEX_OO(req->counts) +
 	     OBJECT_COUNTS_NUM_OO(req->counts); i++)
-		tz_args[i].handle = args_buf[i].o.fd;
+	{
+		tz_args[i].b.offset = (u32)args_buf[i].o.fd;
+		tz_args[i].b.size = 0;
+		pr_info("oo[%d]: fd=%d -> slot=%u/0\n", i,
+			args_buf[i].o.fd, tz_args[i].b.offset);
+	}
 
 	return 0;
 }
