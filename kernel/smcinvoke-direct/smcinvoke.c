@@ -135,7 +135,7 @@ struct smcinvoke_server {
 #define SMCINVOKE_TZ_OBJ_NULL		0
 #define SMCINVOKE_ARGS_ALIGN_SIZE	(sizeof(u64))
 #define SMCINVOKE_TZ_MIN_BUF_SIZE	4096
-#define SMCINVOKE_IN_BUF_SIZE	0x2000UL	/* smaller, TZ was running out of memory */
+#define SMCINVOKE_IN_BUF_SIZE	0xb000UL	/* reference size; -12 turned out to be EBUSY, not ENOMEM */
 #define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)
 
 #define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
@@ -703,7 +703,7 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			      in_shm->paddr, in_shm->size,
 			      out_shm->paddr, out_shm->size, 0, 0, &res);
 
-		if ((s32)res.a0 != 2 && (s32)res.a0 != 1)
+		if ((s32)res.a0 != 2 && (s32)res.a0 != 1 && (s32)res.a0 != -12)
 			break;
 
 		pr_warn_ratelimited("secure side busy (a0=%d), retry %d/%d\n",
@@ -735,7 +735,7 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		 * and the caller should retry.  The vendor client retries on
 		 * -EBUSY, so map it instead of failing the whole invoke.
 		 */
-		if ((int)res.a0 == 2)
+		if ((int)res.a0 == 2 || (int)res.a0 == 1 || (int)res.a0 == -12)
 			return -EBUSY;
 		pr_err("smc status 0x%lx\n", (unsigned long)res.a0);
 		return -EIO;
@@ -760,7 +760,7 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			arm_smccc_smc(cb_rsp_fnid, SMCINVOKE_CB_RSP_ARGINFO,
 				      out_shm->paddr, out_shm->size,
 				      0, 0, 0, 0, &res);
-			if ((s32)res.a0 != 2 && (s32)res.a0 != 1)
+			if ((s32)res.a0 != 2 && (s32)res.a0 != 1 && (s32)res.a0 != -12)
 				break;
 			pr_warn_ratelimited("cb rsp busy (a0=%d), retry %d/%d\n",
 					    (s32)res.a0, retry + 1,
