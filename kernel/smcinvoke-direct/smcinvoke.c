@@ -135,6 +135,7 @@ struct smcinvoke_server {
 #define SMCINVOKE_TZ_OBJ_NULL		0
 #define SMCINVOKE_ARGS_ALIGN_SIZE	(sizeof(u64))
 #define SMCINVOKE_TZ_MIN_BUF_SIZE	4096
+#define SMCINVOKE_IN_BUF_SIZE	0xb000UL	/* matches the reference implementation */
 #define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)
 
 #define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
@@ -1103,7 +1104,16 @@ static long process_invoke_req(struct file *filp, unsigned int cmd,
 		}
 	}
 
+	/*
+	 * TZ sizes its input buffer expectations from this length: the reference
+	 * implementation on this platform passes 0xb000 bytes for every invoke
+	 * (measured with kprobe on a working Android: pa_in=0xb6c09000
+	 * sz_in=0xb000 pa_out=0xb6c14000 sz_out=0x8000).  Handing it the bare
+	 * message size made the second callback of a start fail with BADOBJ.
+	 */
 	inmsg_size = compute_in_msg_size(&req, args_buf);
+	if (inmsg_size < SMCINVOKE_IN_BUF_SIZE)
+		inmsg_size = SMCINVOKE_IN_BUF_SIZE;
 	ret = smcinvoke_alloc_shm(&in_shm, inmsg_size);
 	if (ret) {
 		ret = -ENOMEM;
