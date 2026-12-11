@@ -1042,38 +1042,15 @@ static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
 	     OBJECT_COUNTS_NUM_OI(req->counts);
 	     i < OBJECT_COUNTS_TOTAL(req->counts); i++) {
 		s32 fd = SMCINVOKE_USERSPACE_OBJ_NULL;
-		u32 h = (u32)tz_args->handle;
 
-		/*
-		 * After a callback the secure side leaves the answer in this
-		 * buffer, and it is not obvious where it puts the object-out
-		 * handles.  If the documented slot reads 0, look at the head
-		 * of the buffer and at the slot just after the header before
-		 * giving up - log which one it was.
-		 */
-		if (!h) {
-			u32 alt[2];
-			unsigned int k;
-
-			alt[0] = ((u32 *)buf)[0];
-			alt[1] = ((u32 *)buf)[2];
-			for (k = 0; k < 2; k++) {
-				if (alt[k] && alt[k] != 0xFFFFFFFFu) {
-					h = alt[k];
-					pr_info("oo handle: slot %u empty, using buf[%u]=0x%x\n",
-						i, k ? 2 : 0, h);
-					break;
-				}
-			}
-		}
-
-		ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_TZ_OBJ, h, &fd);
+		ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_TZ_OBJ,
+				     (u32)tz_args->handle, &fd);
 		if (ret)
 			return ret;
 
 		/* remember it so the handle goes back to TZ on close */
-		if (owner && owner->nobjs < ARRAY_SIZE(owner->objs) && h)
-			owner->objs[owner->nobjs++] = h;
+		if (owner && owner->nobjs < ARRAY_SIZE(owner->objs))
+			owner->objs[owner->nobjs++] = (u32)tz_args->handle;
 
 		args_buf[i].o.fd = fd;
 		tz_args++;
