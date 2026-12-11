@@ -1037,6 +1037,13 @@ static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
 		tz_args++;
 	}
 
+	/*
+	 * Object-in arguments live between the buffers and the object-out
+	 * ones; step over them or every OO slot below reads the OI handle
+	 * instead of the handle TZ produced.
+	 */
+	tz_args += OBJECT_COUNTS_NUM_OI(req->counts);
+
 	/* OO: wrap the tz handle TZ produced in a fresh anon-inode fd */
 	for (i = OBJECT_COUNTS_INDEX_OI(req->counts) +
 	     OBJECT_COUNTS_NUM_OI(req->counts);
