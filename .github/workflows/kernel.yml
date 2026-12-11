@@ -406,6 +406,13 @@ jobs:
                  '\t  without the proprietary qseecom driver.\n')
           ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_QSEE_LOADER",
                  "CONFIG_QSEE_LOADER=m\n")
+          # UFS BSG gives userspace the UFS query ioctls used to flip
+          # bBootLunEn (the A/B slot selector).  Without it SG_IO on
+          # /dev/bsg/* returns EINVAL and the slot can only be changed
+          # from fastboot.
+          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_SCSI_UFS_BSG",
+                 "CONFIG_SCSI_UFS_BSG=y\n")
+
           # Android's dynamic partitions are EROFS; without this we cannot
           # mount them read-only from Linux.
           ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_EROFS_FS",
