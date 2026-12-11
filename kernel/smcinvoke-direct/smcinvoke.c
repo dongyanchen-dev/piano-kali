@@ -961,7 +961,7 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 	}
 
 	/* BO: reserve space, payload comes back from TZ */
-	for (i = OBJECT_COUNTS_INDEX_BI(req->counts);
+	for (i = OBJECT_COUNTS_INDEX_BO(req->counts);
 	     i < OBJECT_COUNTS_INDEX_BO(req->counts) +
 	     OBJECT_COUNTS_NUM_BO(req->counts); i++) {
 		offset = ALIGN(offset, SMCINVOKE_ARGS_ALIGN_SIZE);
