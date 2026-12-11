@@ -755,9 +755,18 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 	     rounds++) {
 		process_inbound_req(out_shm);
 
-		memset(&res, 0, sizeof(res));
-		arm_smccc_smc(cb_rsp_fnid, SMCINVOKE_CB_RSP_ARGINFO,
-			      out_shm->paddr, out_shm->size, 0, 0, 0, 0, &res);
+		for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
+			memset(&res, 0, sizeof(res));
+			arm_smccc_smc(cb_rsp_fnid, SMCINVOKE_CB_RSP_ARGINFO,
+				      out_shm->paddr, out_shm->size,
+				      0, 0, 0, 0, &res);
+			if ((s32)res.a0 != 2 && (s32)res.a0 != 1)
+				break;
+			pr_warn_ratelimited("cb rsp busy (a0=%d), retry %d/%d\n",
+					    (s32)res.a0, retry + 1,
+					    SMCINVOKE_SCM_EBUSY_MAX_RETRY);
+			msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
+		}
 		pr_info("cb rsp -> a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
 			(unsigned long)res.a0, (unsigned long)res.a1,
 			(unsigned long)res.a2, (unsigned long)res.a3);
