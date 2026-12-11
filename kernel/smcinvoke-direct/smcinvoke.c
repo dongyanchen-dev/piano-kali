@@ -759,6 +759,11 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 
 		if ((int)res.a0)
 			return -EIO;
+
+		pr_info("after cb rsp: a1=0x%lx out[0..15]=%08x %08x %08x %08x\n",
+			(unsigned long)res.a1,
+			((u32 *)out_shm->vaddr)[0], ((u32 *)out_shm->vaddr)[1],
+			((u32 *)out_shm->vaddr)[2], ((u32 *)out_shm->vaddr)[3]);
 	}
 
 	/* what TZ left for the caller after the last callback */
