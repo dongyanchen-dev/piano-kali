@@ -1082,6 +1082,15 @@ static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
 	     i < OBJECT_COUNTS_TOTAL(req->counts); i++) {
 		s32 fd = SMCINVOKE_USERSPACE_OBJ_NULL;
 
+		/* TZ leaves the slot untouched when it produced no object;
+		 * wrapping 0/-1 in an fd would hand the client a bogus handle
+		 * that crashes it later, so report the error instead. */
+		if ((s32)tz_args->handle <= 0) {
+			pr_warn("oo[%d]: TZ produced no object (0x%x)\n", i,
+				tz_args->handle);
+			return -EINVAL;
+		}
+
 		ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_TZ_OBJ,
 				     (u32)tz_args->handle, &fd);
 		if (ret)
