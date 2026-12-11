@@ -569,6 +569,10 @@ jobs:
           CONFIG_MAGIC_SYSRQ=y
           CONFIG_PSTORE=y
           CONFIG_PSTORE_RAM=y
+          # A/B slot switching needs the UFS query ioctls.  piano-persistent.config
+          # (merged after piano-diagnostic.config) says "is not set", and this
+          # kali.config block is merged last, so it has to win here.
+          CONFIG_SCSI_UFS_BSG=y
           CONFIG_MI_FP=m
           # Backlight must be built in: if ktz8866.ko lives in a module and the
           # initramfs does not load it, the panel comes up with no backlight and
