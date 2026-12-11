@@ -736,8 +736,7 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		 */
 		if ((int)res.a0 == 2)
 			return -EBUSY;
-		pr_err("smc status 0x%lx
-", (unsigned long)res.a0);
+		pr_err("smc status 0x%lx\n", (unsigned long)res.a0);
 		return -EIO;
 	}
 
