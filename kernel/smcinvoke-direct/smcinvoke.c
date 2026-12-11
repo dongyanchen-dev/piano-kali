@@ -135,7 +135,7 @@ struct smcinvoke_server {
 #define SMCINVOKE_TZ_OBJ_NULL		0
 #define SMCINVOKE_ARGS_ALIGN_SIZE	(sizeof(u64))
 #define SMCINVOKE_TZ_MIN_BUF_SIZE	4096
-#define SMCINVOKE_IN_BUF_SIZE	0x1000UL	/* Android sends 4K; 44K was a red herring */
+#define SMCINVOKE_IN_BUF_SIZE	0xb000UL	/* our driver sends the whole message at once; Android fragments */
 #define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)	/* out = in + 4K on Android */
 
 #define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
@@ -1031,6 +1031,24 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 	return 0;
 }
 
+/*
+ * True when the invoke produced at least one object-out slot but TZ left the
+ * handle empty -- the signal that we read the wrong buffer.
+ */
+static bool has_zero_oo(const struct smcinvoke_cmd_req *req, void *args)
+{
+	const union smcinvoke_arg *a = args;
+	size_t i, n = OBJECT_COUNTS_NUM_OO(req->counts);
+
+	for (i = 0; i < n; i++) {
+		const union smcinvoke_arg *p = &a[OBJECT_COUNTS_INDEX_OO(req->counts) + i];
+
+		if (p->o.fd == SMCINVOKE_USERSPACE_OBJ_NULL)
+			return true;
+	}
+	return false;
+}
+
 static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
 				  const struct smcinvoke_cmd_req *req,
 				  union smcinvoke_arg *args_buf,
@@ -1205,8 +1223,17 @@ static long process_invoke_req(struct file *filp, unsigned int cmd,
 
 	/* if invoke op resulted in an err, no need to marshal out */
 	if (!req.result) {
+		/*
+		 * The vendor driver reads the response out of the *in* buffer:
+		 * the SMC is bidirectional and TZ writes its reply back over
+		 * the message it consumed.  Try out first (some TZ builds do
+		 * that), then fall back to in when no object came back.
+		 */
 		ret = marshal_out_invoke_req(out_msg, out_shm.size,
 					     &req, args_buf, tzobj);
+		if (!ret && has_zero_oo(&req, args_buf))
+			ret = marshal_out_invoke_req(in_shm.vaddr, in_shm.size,
+						     &req, args_buf, tzobj);
 		if (ret)
 			goto out;
 
