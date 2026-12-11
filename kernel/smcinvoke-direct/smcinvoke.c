@@ -135,8 +135,8 @@ struct smcinvoke_server {
 #define SMCINVOKE_TZ_OBJ_NULL		0
 #define SMCINVOKE_ARGS_ALIGN_SIZE	(sizeof(u64))
 #define SMCINVOKE_TZ_MIN_BUF_SIZE	4096
-#define SMCINVOKE_IN_BUF_SIZE	0xb000UL	/* reference size; -12 turned out to be EBUSY, not ENOMEM */
-#define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)
+#define SMCINVOKE_IN_BUF_SIZE	0x1000UL	/* Android sends 4K; 44K was a red herring */
+#define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)	/* out = in + 4K on Android */
 
 #define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
 #define SMCINVOKE_OBJ_TYPE_SERVER	1
