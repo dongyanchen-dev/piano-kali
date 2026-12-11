@@ -135,7 +135,7 @@ struct smcinvoke_server {
 #define SMCINVOKE_TZ_OBJ_NULL		0
 #define SMCINVOKE_ARGS_ALIGN_SIZE	(sizeof(u64))
 #define SMCINVOKE_TZ_MIN_BUF_SIZE	4096
-#define SMCINVOKE_IN_BUF_SIZE	0xb000UL	/* matches the reference implementation */
+#define SMCINVOKE_IN_BUF_SIZE	0x2000UL	/* smaller, TZ was running out of memory */
 #define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)
 
 #define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
