@@ -761,6 +761,10 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 			return -EIO;
 	}
 
+	/* what TZ left for the caller after the last callback */
+	print_hex_dump(KERN_INFO, "smcinvoke final out: ", DUMP_PREFIX_OFFSET,
+		       16, 1, out_shm->vaddr, 128, false);
+
 	return 0;
 }
 
