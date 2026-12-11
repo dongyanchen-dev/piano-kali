@@ -397,6 +397,25 @@ jobs:
                   f.write(text)
               print("%s: appended" % path)
 
+          def force_cfg(path, key, value):
+              """Set key=value even if the file says '# key is not set'."""
+              with open(path) as f:
+                  lines = f.read().splitlines()
+              out, done = [], False
+              for ln in lines:
+                  st = ln.strip()
+                  if st.startswith(key + "=") or st == "# %s is not set" % key:
+                      if not done:
+                          out.append("%s=%s" % (key, value))
+                          done = True
+                      continue
+                  out.append(ln)
+              if not done:
+                  out.append("%s=%s" % (key, value))
+              with open(path, "w") as f:
+                  f.write("\n".join(out) + "\n")
+              print("%s: forced %s=%s" % (path, key, value))
+
           ensure("piano/drivers/firmware/qcom/Makefile", "qsee_loader",
                  "obj-$(CONFIG_QSEE_LOADER)\t+= qsee_loader.o\n")
           ensure("piano/drivers/firmware/qcom/Kconfig", "config QSEE_LOADER",
@@ -410,8 +429,8 @@ jobs:
           # bBootLunEn (the A/B slot selector).  Without it SG_IO on
           # /dev/bsg/* returns EINVAL and the slot can only be changed
           # from fastboot.
-          ensure("piano/arch/arm64/configs/piano-diagnostic.config", "CONFIG_SCSI_UFS_BSG",
-                 "CONFIG_SCSI_UFS_BSG=y\n")
+          force_cfg("piano/arch/arm64/configs/piano-diagnostic.config",
+                    "CONFIG_SCSI_UFS_BSG", "y")
 
           # Android's dynamic partitions are EROFS; without this we cannot
           # mount them read-only from Linux.
