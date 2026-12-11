@@ -719,9 +719,9 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 		(unsigned long)res.a2, (unsigned long)res.a3);
 
 	print_hex_dump(KERN_INFO, "smcinvoke in:  ", DUMP_PREFIX_OFFSET,
-		       16, 1, in_shm->vaddr, 128, false);
+		       16, 1, in_shm->vaddr, 512, false);
 	print_hex_dump(KERN_INFO, "smcinvoke out: ", DUMP_PREFIX_OFFSET,
-		       16, 1, out_shm->vaddr, 64, false);
+		       16, 1, out_shm->vaddr, 128, false);
 
 	if (response_type)
 		*response_type = res.a1;
