@@ -728,8 +728,18 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 	if (result)
 		*result = (s32)res.a2;
 
-	if ((int)res.a0)
+	if ((int)res.a0) {
+		/*
+		 * QCOM_SCM_WAITQ_SLEEP (2) means the secure side is still busy
+		 * and the caller should retry.  The vendor client retries on
+		 * -EBUSY, so map it instead of failing the whole invoke.
+		 */
+		if ((int)res.a0 == 2)
+			return -EBUSY;
+		pr_err("smc status 0x%lx
+", (unsigned long)res.a0);
 		return -EIO;
+	}
 
 	/*
 	 * 2. serve the callbacks TZ asks for.
