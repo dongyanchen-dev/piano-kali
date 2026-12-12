@@ -135,7 +135,7 @@ struct smcinvoke_server {
 #define SMCINVOKE_TZ_OBJ_NULL		0
 #define SMCINVOKE_ARGS_ALIGN_SIZE	(sizeof(u64))
 #define SMCINVOKE_TZ_MIN_BUF_SIZE	4096
-#define SMCINVOKE_IN_BUF_SIZE	0xb000UL	/* our driver sends the whole message at once; Android fragments */
+#define SMCINVOKE_IN_BUF_SIZE	0x1000UL	/* TZ answers OBJECT_ERROR_SIZE_IN for 44K */
 #define SMCINVOKE_OUT_BUF_SIZE		(32 * 1024)	/* out = in + 4K on Android */
 
 #define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
