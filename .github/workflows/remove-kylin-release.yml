@@ -1,0 +1,30 @@
+name: remove-kylin-release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/remove-kylin-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  remove:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Delete Kylin-only release from Kali repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view kylin-inputs-legacy --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete kylin-inputs-legacy \
+              --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          else
+            echo "Kylin release already absent"
+          fi
