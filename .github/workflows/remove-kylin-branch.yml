@@ -1,0 +1,29 @@
+name: remove-kylin-branch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/remove-kylin-branch.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  remove:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Delete separated Kylin branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin refs/heads/kylin >/dev/null; then
+            git push origin --delete kylin
+          else
+            echo "kylin branch already absent"
+          fi
