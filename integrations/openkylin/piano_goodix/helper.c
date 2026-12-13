@@ -27,7 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define HAL_PATH "libgf_hal.so"
+#define HAL_PATH "/opt/andsim/fingerprint.goodix.so"
 #define SOCKET_PATH "/run/piano-fingerprint/goodix.sock"
 #define TEMPLATE_ROOT "/var/lib/piano-fingerprint/templates"
 #define MODULE_TAG UINT32_C(0x48574d54)
