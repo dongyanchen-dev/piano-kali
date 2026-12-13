@@ -4,9 +4,8 @@
  * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2025 piano-kali port. Trimmed minimal subset of the upstream
  * smcinvoke driver: /dev/smcinvoke char device + INVOKE/SERVER/ACCEPT
- * ioctls + the SMC invoke path (qcom_scm_qtee_invoke_smc, owner=0x82,
- * SMC function ID 0x12820602). Callback server/kthread, qseecom proxy,
- * msm_ion, tzmem and memory-object management are intentionally dropped.
+ * ioctls. Transport, interrupted-call continuation, wait queues and busy
+ * handling are provided by the Qualcomm SCM core.
  */
 
 #define pr_fmt(fmt) "smcinvoke: %s: " fmt, __func__
@@ -15,7 +14,7 @@
 #include <linux/miscdevice.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
-#include <linux/arm-smccc.h>
+#include <linux/overflow.h>
 #include <linux/gfp.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -41,7 +40,7 @@
 
 /* _IOWR(0x98, 1, struct smcinvoke_cmd_req)   == 0xc0209801 */
 #define SMCINVOKE_IOCTL_INVOKE_REQ		_IOWR(0x98, 1, struct smcinvoke_cmd_req)
-/* _IOWR(0x98, 2, struct smcinvoke_accept)   == 0xc0209802 */
+/* _IOWR(0x98, 2, struct smcinvoke_accept)   == 0xc0389802 */
 #define SMCINVOKE_IOCTL_ACCEPT_REQ		_IOWR(0x98, 2, struct smcinvoke_accept)
 /* _IOWR(0x98, 3, struct smcinvoke_server)   == 0xc0109803 */
 #define SMCINVOKE_IOCTL_SERVER_REQ		_IOWR(0x98, 3, struct smcinvoke_server)
@@ -76,7 +75,7 @@ struct smcinvoke_cmd_req {
 /*
  * 56 bytes, matching upstream and the vendor userspace library, which issues
  * this as _IOWR(0x98, 2, 56) == 0xc0389802.  (A 32-byte variant would come
- * out as 0xc0209802 and never reach this handler.)
+ * out as 0xc0389802 and never reach this handler.)
  */
 struct smcinvoke_accept {
 	__u32 has_resp;
@@ -141,16 +140,6 @@ struct smcinvoke_server {
 #define SMCINVOKE_OBJ_TYPE_TZ_OBJ	0
 #define SMCINVOKE_OBJ_TYPE_SERVER	1
 
-#define SMCINVOKE_SCM_EBUSY_WAIT_MS	30
-#define SMCINVOKE_SCM_EBUSY_MAX_RETRY	200
-
-/* SMC invoked via qcom_scm_qtee_invoke_smc():
- *   svc   = QCOM_SCM_SVC_SMCINVOKE       (0x06)
- *   cmd   = QCOM_SCM_SMCINVOKE_INVOKE    (0x02)
- *   owner = ARM_SMCCC_OWNER_TRUSTED_OS   (0x82)
- * => SMC function ID = 0x12820602
- */
-
 /* ------------------------------------------------------------------ */
 /* Data structures                                                     */
 /* ------------------------------------------------------------------ */
@@ -161,14 +150,6 @@ struct smcinvoke_file_data {
 		u32 tzhandle;
 		u16 server_id;
 	};
-	/*
-	 * Handles TZ handed back through object-out arguments.  Userspace never
-	 * releases them, so the secure side keeps the objects alive and its heap
-	 * runs dry after a couple of runs.  Remember them here and hand them
-	 * back when the file is closed.
-	 */
-	u32 objs[16];
-	u32 nobjs;
 };
 
 #define CB_TXN_QUEUED	0
@@ -189,18 +170,14 @@ struct smcinvoke_server_info {
 	size_t cb_buf_size;
 	u32 next_txn_id;
 	struct list_head reqs;
+	struct kref refs;
+	unsigned int queued;
 	wait_queue_head_t req_wq;
 	wait_queue_head_t rsp_wq;
 	bool defunct;
 };
 
 #define SMCINVOKE_RESULT_INBOUND_REQ_NEEDED	3
-/* vendor value; the 64-bit variant (0x72000601) is tried as a fallback */
-static unsigned long cb_rsp_fnid = 0x32000601UL;
-module_param(cb_rsp_fnid, ulong, 0644);
-MODULE_PARM_DESC(cb_rsp_fnid, "SMC function ID for the callback response");
-#define SMCINVOKE_CB_RSP_ARGINFO		0x22UL	/* 2 args: BUF_RW, VAL */
-
 /* defined below; the callback marshaller needs it earlier */
 static int get_tzhandle_from_uhandle(int32_t uhandle, int32_t cb_server_fd,
 				     uint32_t *tzhandle);
@@ -288,6 +265,14 @@ static struct smcinvoke_server_info *find_server_locked(u16 id)
 	return NULL;
 }
 
+static void free_server(struct kref *refs)
+{
+	struct smcinvoke_server_info *srv =
+		container_of(refs, struct smcinvoke_server_info, refs);
+
+	kfree(srv);
+}
+
 static const struct file_operations g_smcinvoke_fops;
 
 static struct miscdevice smcinvoke_misc = {
@@ -295,7 +280,6 @@ static struct miscdevice smcinvoke_misc = {
 	.name = "smcinvoke",
 	.fops = &g_smcinvoke_fops,
 };
-
 
 /* ------------------------------------------------------------------ */
 /* SHM allocation                                                      */
@@ -343,6 +327,7 @@ static int smcinvoke_alloc_shm(struct smcinvoke_shm *shm, size_t size)
 	if (!shm->vaddr)
 		return -ENOMEM;
 
+	memset(shm->vaddr, 0, padded);
 	shm->paddr = qcom_tzmem_to_phys(shm->vaddr);
 	shm->size = padded;
 	shm->bridged = false;
@@ -370,47 +355,6 @@ static void smcinvoke_free_shm(struct smcinvoke_shm *shm)
 /* ------------------------------------------------------------------ */
 
 /*
- * The Qualcomm vendor kernel encodes the SMC function ID with its own
- * private layout, not the standard ARM SMCCC one that mainline
- * ARM_SMCCC_CALL_VAL() produces:
- *
- *   vendor:   (type << 28) | (conv << 24) | (owner << 16) | (svc << 8 | cmd)
- *   mainline: (type << 31) | (conv << 30) | (owner << 24) | funcid
- *
- * For smcinvoke the vendor value (verified against the stock
- * si_core_module.ko on this board) is
- *
- *   owner = 0x82 (TRUSTED_OS), svc = 0x06, cmd = 0x02
- *   -> function ID 0x12820602, arginfo 0x4222
- *
- * qcom_scm_qtee_invoke_smc() would re-encode this through the mainline
- * macro and hand the secure world 0x72000602, which it rejects with
- * -EINVAL.  Issue the raw SMC ourselves so the vendor encoding is
- * preserved.
- */
-/*
- * Both the SMC function ID and the arginfo are module parameters so the
- * encoding can be probed on hardware without a rebuild.  The vendor
- * sources and the disassembled si_core_module.ko disagree on the exact
- * value (0x32000602 vs 0x12820602), so try them at insmod time:
- *
- *   insmod smcinvoke.ko smc_fnid=0x32000602
- *
- * Known candidates:
- *   0x32000602  SMC32, owner 50 (TRUSTED_OS), svc 6, cmd 2   (vendor source)
- *   0x12820602  QTI private layout, owner 0x82              (.ko constant)
- *   0x72000602  mainline ARM_SMCCC_CALL_VAL, SMC64 owner 50
- *   0x42000602  mainline ARM_SMCCC_CALL_VAL, SMC64 owner 2
- */
-static unsigned long smc_fnid = 0x72000602UL;
-module_param(smc_fnid, ulong, 0644);
-MODULE_PARM_DESC(smc_fnid, "SMC function ID for smcinvoke (default 0x72000602)");
-
-static unsigned long smc_arginfo = 0x224UL;
-module_param(smc_arginfo, ulong, 0644);
-MODULE_PARM_DESC(smc_arginfo, "SMC arginfo word (default 0x224 = QTI layout, nargs in bits 3:0)");
-
-/*
  * Deliver a TZ callback request to the userspace server that owns the target
  * callback object, wait for its answer, and leave that answer in the out
  * buffer so the SMC can be re-issued as a CB response.
@@ -428,11 +372,8 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 		return;
 	}
 
-	print_hex_dump(KERN_INFO, "smcinvoke cb req: ", DUMP_PREFIX_OFFSET,
-		       16, 1, req, min_t(size_t, out_shm->size, 96), false);
-
 	server_id = TZHANDLE_GET_SERVER(req->hdr.tzhandle);
-	pr_info("inbound req: tzhandle=0x%x op=0x%x counts=0x%x server=%u\n",
+	pr_debug("inbound req: tzhandle=0x%x op=0x%x counts=0x%x server=%u\n",
 		req->hdr.tzhandle, req->hdr.op, req->hdr.counts, server_id);
 
 	txn = kzalloc(sizeof(*txn), GFP_KERNEL);
@@ -467,6 +408,9 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 	}
 	if (srv->cb_buf_size && txn->req_len > srv->cb_buf_size)
 		txn->req_len = srv->cb_buf_size;
+	/* The invoking thread owns its transaction until the wait completes. */
+	kref_get(&srv->refs);
+	WRITE_ONCE(srv->queued, srv->queued + 1);
 	txn->txn_id = ++srv->next_txn_id;
 	list_add_tail(&txn->node, &srv->reqs);
 	mutex_unlock(&g_smcinvoke_lock);
@@ -474,27 +418,27 @@ static void process_inbound_req(struct smcinvoke_shm *out_shm)
 	wake_up_interruptible_all(&srv->req_wq);
 
 	wret = wait_event_interruptible_timeout(srv->rsp_wq,
-						txn->state == CB_TXN_DONE,
+						READ_ONCE(txn->state) == CB_TXN_DONE ||
+						READ_ONCE(srv->defunct),
 						5 * HZ);
 
 	mutex_lock(&g_smcinvoke_lock);
 	list_del(&txn->node);
+	if (txn->state == CB_TXN_QUEUED)
+		WRITE_ONCE(srv->queued, srv->queued - 1);
 	if (txn->state == CB_TXN_DONE)
 		memcpy(out_shm->vaddr, txn->req, txn->req_len);
 	else
 		req->result = OBJECT_ERROR_ABORT;
 	mutex_unlock(&g_smcinvoke_lock);
 
-	print_hex_dump(KERN_INFO, "smcinvoke cb rsp: ", DUMP_PREFIX_OFFSET,
-		       16, 1, out_shm->vaddr, min_t(size_t, out_shm->size, 96),
-		       false);
-	pr_info("inbound req txn=%u done state=%d wret=%ld\n",
+	pr_debug("inbound req txn=%u done state=%d wret=%ld\n",
 		txn->txn_id, txn->state, wret);
+	kref_put(&srv->refs, free_server);
 
 	kfree(txn->req);
 	kfree(txn);
 }
-
 
 #define TZCB_ARG_ALIGN	8
 
@@ -517,7 +461,7 @@ static int tzcb_to_user(const struct smcinvoke_tzcb_req *req, size_t req_len,
 	size_t off = sizeof(union smcinvoke_arg) * total;
 	u32 i;
 
-	if (!ubuf || ulen < off)
+	if (!ubuf || ulen < off || struct_size(req, args, total) > req_len)
 		return -EINVAL;
 
 	for (i = 0; i < total; i++) {
@@ -525,7 +469,7 @@ static int tzcb_to_user(const struct smcinvoke_tzcb_req *req, size_t req_len,
 
 		memset(&a, 0, sizeof(a));
 
-		if (i < OBJECT_COUNTS_INDEX_OI(req->hdr.counts)) {
+		if (i < OBJECT_COUNTS_INDEX_BO(req->hdr.counts)) {
 			/* buffer in: give userspace an address and copy the data */
 			size_t sz = tz[i].b.size;
 
@@ -550,7 +494,7 @@ static int tzcb_to_user(const struct smcinvoke_tzcb_req *req, size_t req_len,
 			/* buffer out (and objects, passed through as-is) */
 			size_t sz = tz[i].b.size;
 
-			if (i < OBJECT_COUNTS_INDEX_OO(req->hdr.counts)) {
+			if (i < OBJECT_COUNTS_INDEX_OI(req->hdr.counts)) {
 				off = tzcb_align(off);
 				/*
 				 * TZ may ask for more room than the caller offered
@@ -610,8 +554,11 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 	u32 total = OBJECT_COUNTS_TOTAL(req->hdr.counts);
 	u32 i;
 
+	if (struct_size(req, args, total) > req_len ||
+	    (!result && total * sizeof(union smcinvoke_arg) > ulen))
+		return -EINVAL;
 	req->result = result;
-	pr_info("cb answer: result=%d counts=0x%x\n", result, req->hdr.counts);
+	pr_debug("cb answer: result=%d counts=0x%x\n", result, req->hdr.counts);
 	if (result)
 		return 0;
 
@@ -634,13 +581,13 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 			}
 		}
 		if (max_off) {
-			size_t tail = max_off + max_sz;
+			size_t tail = (size_t)max_off + max_sz;
 
 			tail = (tail + SMCINVOKE_ARGS_ALIGN_SIZE - 1) &
 			       ~(size_t)(SMCINVOKE_ARGS_ALIGN_SIZE - 1);
 			if (tail < req_len) {
 				memset((u8 *)req + tail, 0, req_len - tail);
-				pr_info("cb tail cleared from 0x%zx to 0x%zx\n",
+				pr_debug("cb tail cleared from 0x%zx to 0x%zx\n",
 					tail, req_len);
 			}
 		}
@@ -656,6 +603,10 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 		if (i < OBJECT_COUNTS_INDEX_BO(req->hdr.counts))
 			continue;	/* buffer in: already in place */
 
+		if (i >= OBJECT_COUNTS_INDEX_OI(req->hdr.counts) &&
+		    i < OBJECT_COUNTS_INDEX_OO(req->hdr.counts))
+			continue;
+
 		if (i >= OBJECT_COUNTS_INDEX_OO(req->hdr.counts)) {
 			u32 tzh;
 
@@ -667,11 +618,6 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 			tz[i].handle = (s32)tzh;
 			continue;
 		}
-
-		pr_info("cb arg[%u]: user addr=0x%llx size=%llu -> tz off=0x%x size=0x%x\n",
-			i, (unsigned long long)a.b.addr,
-			(unsigned long long)a.b.size,
-			tz[i].b.offset, tz[i].b.size);
 
 		/* buffer out: write where TZ expects it */
 		if (a.b.size > tz[i].b.size)
@@ -690,105 +636,28 @@ static int tzcb_from_user(struct smcinvoke_tzcb_req *req, size_t req_len,
 }
 
 static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
-			       struct smcinvoke_shm *out_shm,
-			       s32 *result, u64 *response_type)
+			       struct smcinvoke_shm *out_shm, s32 *result)
 {
-	struct arm_smccc_res res;
-	int retry, rounds;
+	u64 status = 0, type = 0;
+	int ret, rounds = 0;
 
-	/* 1. the invoke itself */
-	for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
-		memset(&res, 0, sizeof(res));
-		arm_smccc_smc(smc_fnid, smc_arginfo,
-			      in_shm->paddr, in_shm->size,
-			      out_shm->paddr, out_shm->size, 0, 0, &res);
-
-		if ((s32)res.a0 != 2 && (s32)res.a0 != 1 && (s32)res.a0 != -12)
-			break;
-
-		pr_warn_ratelimited("secure side busy (a0=%d), retry %d/%d\n",
-				    (s32)res.a0, retry + 1,
-				    SMCINVOKE_SCM_EBUSY_MAX_RETRY);
-		msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
-	}
-
-	pr_info("smc id=0x%lx arginfo=0x%lx in=0x%llx/%zu out=0x%llx/%zu -> a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-		smc_fnid, smc_arginfo,
-		(u64)in_shm->paddr, in_shm->size,
-		(u64)out_shm->paddr, out_shm->size,
-		(unsigned long)res.a0, (unsigned long)res.a1,
-		(unsigned long)res.a2, (unsigned long)res.a3);
-
-	print_hex_dump(KERN_INFO, "smcinvoke in:  ", DUMP_PREFIX_OFFSET,
-		       16, 1, in_shm->vaddr, 512, false);
-	print_hex_dump(KERN_INFO, "smcinvoke out: ", DUMP_PREFIX_OFFSET,
-		       16, 1, out_shm->vaddr, 128, false);
-
-	if (response_type)
-		*response_type = res.a1;
-	if (result)
-		*result = (s32)res.a2;
-
-	if ((int)res.a0) {
-		/*
-		 * QCOM_SCM_WAITQ_SLEEP (2) means the secure side is still busy
-		 * and the caller should retry.  The vendor client retries on
-		 * -EBUSY, so map it instead of failing the whole invoke.
-		 */
-		if ((int)res.a0 == 2 || (int)res.a0 == 1 || (int)res.a0 == -12)
-			return -EBUSY;
-		pr_err("smc status 0x%lx\n", (unsigned long)res.a0);
-		return -EIO;
-	}
-
-	/*
-	 * 2. serve the callbacks TZ asks for.
-	 *
-	 * The order matters: TZ leaves the request in the out buffer, we fill
-	 * that same buffer with the answer and send it back as a CB response.
-	 * If the answer is accepted but TZ wants yet another callback it has
-	 * already written the next request into the buffer, so go straight
-	 * back to process_inbound_req() - do not resend anything.
-	 */
-	for (rounds = 0;
-	     rounds < 8 && (u64)res.a1 == SMCINVOKE_RESULT_INBOUND_REQ_NEEDED;
-	     rounds++) {
+	ret = qcom_scm_qtee_invoke_smc(in_shm->paddr, in_shm->size,
+				       out_shm->paddr, out_shm->size,
+				       &status, &type);
+	while (!ret && type == SMCINVOKE_RESULT_INBOUND_REQ_NEEDED) {
+		if (rounds++ == 8)
+			return -ELOOP;
 		process_inbound_req(out_shm);
-
-		for (retry = 0; retry < SMCINVOKE_SCM_EBUSY_MAX_RETRY; retry++) {
-			memset(&res, 0, sizeof(res));
-			arm_smccc_smc(cb_rsp_fnid, SMCINVOKE_CB_RSP_ARGINFO,
-				      out_shm->paddr, out_shm->size,
-				      0, 0, 0, 0, &res);
-			if ((s32)res.a0 != 2 && (s32)res.a0 != 1 && (s32)res.a0 != -12)
-				break;
-			pr_warn_ratelimited("cb rsp busy (a0=%d), retry %d/%d\n",
-					    (s32)res.a0, retry + 1,
-					    SMCINVOKE_SCM_EBUSY_MAX_RETRY);
-			msleep(SMCINVOKE_SCM_EBUSY_WAIT_MS);
-		}
-		pr_info("cb rsp -> a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx\n",
-			(unsigned long)res.a0, (unsigned long)res.a1,
-			(unsigned long)res.a2, (unsigned long)res.a3);
-
-		if (response_type)
-			*response_type = res.a1;
-		if (result)
-			*result = (s32)res.a2;
-
-		if ((int)res.a0)
-			return -EIO;
-
-		pr_info("after cb rsp: a1=0x%lx out[0..15]=%08x %08x %08x %08x\n",
-			(unsigned long)res.a1,
-			((u32 *)out_shm->vaddr)[0], ((u32 *)out_shm->vaddr)[1],
-			((u32 *)out_shm->vaddr)[2], ((u32 *)out_shm->vaddr)[3]);
+		ret = qcom_scm_qtee_callback_response(out_shm->paddr,
+						       out_shm->size,
+						       &status, &type);
 	}
+	if (ret)
+		return ret;
+	if (type)
+		return -EPROTO;
 
-	/* what TZ left for the caller after the last callback */
-	print_hex_dump(KERN_INFO, "smcinvoke final out: ", DUMP_PREFIX_OFFSET,
-		       16, 1, out_shm->vaddr, 128, false);
-
+	*result = (s32)status;
 	return 0;
 }
 
@@ -796,50 +665,48 @@ static int smcinvoke_scm_call(struct smcinvoke_shm *in_shm,
 /* Object helpers                                                      */
 /* ------------------------------------------------------------------ */
 
-static int get_fd_for_obj(u32 obj_type, u32 obj, s32 *fd)
+/* Reserve all output descriptors before invoking the service. Only publish
+ * them after both user copies succeed. Each file owns one remote reference.
+ */
+struct smcinvoke_pending_fd {
+	int fd;
+	struct file *file;
+};
+
+static int prepare_object_fd(struct smcinvoke_pending_fd *entry, u32 type, u32 id)
 {
-	int unused_fd = -1, ret = -EINVAL;
-	struct file *f = NULL;
-	struct smcinvoke_file_data *cxt = NULL;
+	struct smcinvoke_file_data *ctx;
+	struct file *file;
+	int fd;
 
-	cxt = kzalloc(sizeof(*cxt), GFP_KERNEL);
-	if (!cxt)
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
 		return -ENOMEM;
+	ctx->context_type = type;
+	if (type == SMCINVOKE_OBJ_TYPE_SERVER)
+		ctx->server_id = id;
+	else
+		ctx->tzhandle = id;
 
-	if (obj_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ) {
-		cxt->context_type = SMCINVOKE_OBJ_TYPE_TZ_OBJ;
-		cxt->tzhandle = obj;
-	} else if (obj_type == SMCINVOKE_OBJ_TYPE_SERVER) {
-		cxt->context_type = SMCINVOKE_OBJ_TYPE_SERVER;
-		cxt->server_id = obj;
-	} else {
-		goto out;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		kfree(ctx);
+		return fd;
 	}
-
-	unused_fd = get_unused_fd_flags(O_RDWR);
-	if (unused_fd < 0)
-		goto out;
-
-	f = anon_inode_getfile(SMCINVOKE_DEV, &g_smcinvoke_fops, cxt, O_RDWR);
-	if (IS_ERR(f))
-		goto out;
-
-	*fd = unused_fd;
-	fd_install(*fd, f);
+	file = anon_inode_getfile(SMCINVOKE_DEV, &g_smcinvoke_fops, ctx, O_RDWR);
+	if (IS_ERR(file)) {
+		put_unused_fd(fd);
+		kfree(ctx);
+		return PTR_ERR(file);
+	}
+	entry->fd = fd;
+	entry->file = file;
 	return 0;
-
-out:
-	if (unused_fd >= 0)
-		put_unused_fd(unused_fd);
-	kfree(cxt);
-	return ret;
 }
 
 /* ------------------------------------------------------------------ */
 /* Userspace handle -> TZ handle mapping                              */
 /* ------------------------------------------------------------------ */
-
-#define SMCINVOKE_USERSPACE_OBJ_NULL	(-1)
 
 #define UHANDLE_IS_FD(h)	((h) >= 0)
 #define UHANDLE_IS_NULL(h)	((h) == SMCINVOKE_USERSPACE_OBJ_NULL)
@@ -923,21 +790,22 @@ static int get_tzhandle_from_uhandle(int32_t uhandle, int32_t cb_server_fd,
 /* Marshalling                                                         */
 /* ------------------------------------------------------------------ */
 
-static size_t compute_in_msg_size(const struct smcinvoke_cmd_req *req,
-				  const union smcinvoke_arg *args_buf)
+static int compute_in_msg_size(const struct smcinvoke_cmd_req *req,
+			       const union smcinvoke_arg *args, size_t *size)
 {
-	size_t total_size = sizeof(struct smcinvoke_msg_hdr) +
-			    OBJECT_COUNTS_TOTAL(req->counts) *
-			    sizeof(union smcinvoke_tz_args);
-	size_t i = 0;
+	size_t n = sizeof(struct smcinvoke_msg_hdr) +
+		   OBJECT_COUNTS_TOTAL(req->counts) * sizeof(union smcinvoke_tz_args);
+	size_t i;
 
-	total_size = ALIGN(total_size, SMCINVOKE_ARGS_ALIGN_SIZE);
-
-	while (i < OBJECT_COUNTS_NUM_buffers(req->counts))
-		total_size = total_size +
-			     ALIGN(args_buf[i++].b.size, SMCINVOKE_ARGS_ALIGN_SIZE);
-
-	return PAGE_ALIGN(total_size);
+	n = ALIGN(n, SMCINVOKE_ARGS_ALIGN_SIZE);
+	for (i = 0; i < OBJECT_COUNTS_NUM_buffers(req->counts); i++) {
+		if (args[i].b.size > U32_MAX ||
+		    check_add_overflow(n, ALIGN(args[i].b.size, SMCINVOKE_ARGS_ALIGN_SIZE), &n) ||
+		    n > U32_MAX)
+			return -E2BIG;
+	}
+	*size = max_t(size_t, PAGE_ALIGN(n), SMCINVOKE_IN_BUF_SIZE);
+	return 0;
 }
 
 static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
@@ -998,10 +866,6 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 	     OBJECT_COUNTS_NUM_OI(req->counts); i++) {
 		u32 tzh = 0;
 
-		pr_info("oi[%d]: fd=%d cb_srv=%d hdr=%zu tzoff=%zu\n", i,
-			args_buf[i].o.fd, args_buf[i].o.cb_server_fd,
-			sizeof(struct smcinvoke_msg_hdr),
-			(size_t)((u8 *)&tz_args[i] - buf));
 		ret = get_tzhandle_from_uhandle(args_buf[i].o.fd,
 						 args_buf[i].o.cb_server_fd,
 						 &tzh);
@@ -1013,115 +877,55 @@ static int marshal_in_invoke_req(const struct smcinvoke_cmd_req *req,
 		/* the whole 8-byte slot must be written: TZ reads handle+size */
 		tz_args[i].b.offset = (u32)tzh;
 		tz_args[i].b.size = 0;
-		pr_info("oi[%d]: ret=%d tzh=0x%x slot=%u/%u\n", i, ret, tzh,
-			tz_args[i].b.offset, tz_args[i].b.size);
 	}
 
-	/* OO: tz handle of the output object (TZ fills, driver wraps in fd) */
+	/* Output handles belong to QTEE. Mark unfilled slots explicitly. */
 	for (i = OBJECT_COUNTS_INDEX_OO(req->counts);
-	     i < OBJECT_COUNTS_INDEX_OO(req->counts) +
-	     OBJECT_COUNTS_NUM_OO(req->counts); i++)
-	{
-		tz_args[i].b.offset = (u32)args_buf[i].o.fd;
-		tz_args[i].b.size = 0;
-		pr_info("oo[%d]: fd=%d -> slot=%u/0\n", i,
-			args_buf[i].o.fd, tz_args[i].b.offset);
-	}
+	     i < OBJECT_COUNTS_TOTAL(req->counts); i++)
+		tz_args[i].handle = SMCINVOKE_TZ_OBJ_NULL;
 
 	return 0;
 }
 
-/*
- * True when the invoke produced at least one object-out slot but TZ left the
- * handle empty -- the signal that we read the wrong buffer.
- */
-static bool has_zero_oo(const struct smcinvoke_cmd_req *req, void *args)
-{
-	const union smcinvoke_arg *a = args;
-	size_t i, n = OBJECT_COUNTS_NUM_OO(req->counts);
-
-	for (i = 0; i < n; i++) {
-		const union smcinvoke_arg *p = &a[OBJECT_COUNTS_INDEX_OO(req->counts) + i];
-
-		if (p->o.fd == SMCINVOKE_USERSPACE_OBJ_NULL)
-			return true;
-	}
-	return false;
-}
-
-static int marshal_out_invoke_req(const u8 *buf, size_t buf_size,
+static int marshal_out_invoke_req(const struct smcinvoke_shm *in,
 				  const struct smcinvoke_cmd_req *req,
-				  union smcinvoke_arg *args_buf,
-				  struct smcinvoke_file_data *owner)
+				  union smcinvoke_arg *args,
+				  struct smcinvoke_pending_fd *pending)
 {
-	int i = 0, ret = -EINVAL;
-	union smcinvoke_tz_args *tz_args;
-	size_t offset;
+	const struct smcinvoke_msg_hdr *header = in->vaddr;
+	const union smcinvoke_tz_args *wire = (const void *)(header + 1);
+	size_t first = OBJECT_COUNTS_INDEX_OO(req->counts);
+	size_t total = OBJECT_COUNTS_TOTAL(req->counts);
+	size_t i;
+	int ret = 0;
 
-	offset = sizeof(struct smcinvoke_msg_hdr) +
-		 OBJECT_COUNTS_TOTAL(req->counts) *
-		 sizeof(union smcinvoke_tz_args);
+	/* Record all valid references before copying anything that could fail. */
+	for (i = first; i < total; i++) {
+		struct smcinvoke_pending_fd *entry = &pending[i - first];
+		struct smcinvoke_file_data *ctx = entry->file->private_data;
 
-	if (offset > buf_size)
-		return -EINVAL;
-
-	tz_args = (union smcinvoke_tz_args *)(buf + sizeof(struct smcinvoke_msg_hdr));
-
-	if (!args_buf)
-		return 0;
-
-	/* BO: copy payload back to user */
-	for (i = OBJECT_COUNTS_INDEX_BI(req->counts) +
-	     OBJECT_COUNTS_NUM_BI(req->counts);
-	     i < OBJECT_COUNTS_INDEX_BI(req->counts) +
-	     OBJECT_COUNTS_NUM_BI(req->counts) +
-	     OBJECT_COUNTS_NUM_BO(req->counts); i++) {
-		if (buf_size - tz_args->b.offset < tz_args->b.size ||
-		    tz_args->b.offset > buf_size)
-			return -EINVAL;
-
-		args_buf[i].b.size = tz_args->b.size;
-		if (copy_to_user(u64_to_user_ptr(args_buf[i].b.addr),
-				 buf + tz_args->b.offset, tz_args->b.size))
-			return -EFAULT;
-		tz_args++;
-	}
-
-	/*
-	 * Object-in arguments live between the buffers and the object-out
-	 * ones; step over them or every OO slot below reads the OI handle
-	 * instead of the handle TZ produced.
-	 */
-	tz_args += OBJECT_COUNTS_NUM_OI(req->counts);
-
-	/* OO: wrap the tz handle TZ produced in a fresh anon-inode fd */
-	for (i = OBJECT_COUNTS_INDEX_OI(req->counts) +
-	     OBJECT_COUNTS_NUM_OI(req->counts);
-	     i < OBJECT_COUNTS_TOTAL(req->counts); i++) {
-		s32 fd = SMCINVOKE_USERSPACE_OBJ_NULL;
-
-		/* TZ leaves the slot untouched when it produced no object;
-		 * wrapping 0/-1 in an fd would hand the client a bogus handle
-		 * that crashes it later, so report the error instead. */
-		if ((s32)tz_args->handle <= 0) {
-			pr_warn("oo[%d]: TZ produced no object (0x%x)\n", i,
-				tz_args->handle);
-			return -EINVAL;
+		if (wire[i].handle <= 0) {
+			ret = -EINVAL;
+			continue;
 		}
-
-		ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_TZ_OBJ,
-				     (u32)tz_args->handle, &fd);
-		if (ret)
-			return ret;
-
-		/* remember it so the handle goes back to TZ on close */
-		if (owner && owner->nobjs < ARRAY_SIZE(owner->objs))
-			owner->objs[owner->nobjs++] = (u32)tz_args->handle;
-
-		args_buf[i].o.fd = fd;
-		tz_args++;
+		ctx->tzhandle = wire[i].handle;
+		args[i].o.fd = entry->fd;
 	}
+	if (ret)
+		return ret;
 
+	for (i = OBJECT_COUNTS_INDEX_BO(req->counts);
+	     i < OBJECT_COUNTS_INDEX_OI(req->counts); i++) {
+		size_t offset = wire[i].b.offset, len = wire[i].b.size;
+
+		if (offset > in->size || len > in->size - offset ||
+		    len > args[i].b.size)
+			return -EINVAL;
+		if (len && copy_to_user(u64_to_user_ptr(args[i].b.addr),
+					in->vaddr + offset, len))
+			return -EFAULT;
+		args[i].b.size = len;
+	}
 	return 0;
 }
 
@@ -1137,10 +941,8 @@ static long process_invoke_req(struct file *filp, unsigned int cmd,
 	struct smcinvoke_file_data *tzobj = filp->private_data;
 	union smcinvoke_arg *args_buf = NULL;
 	struct smcinvoke_shm in_shm = {0}, out_shm = {0};
-	u8 *in_msg, *out_msg;
-	size_t inmsg_size, nr_args;
-	u64 response_type;
-	bool tz_acked = false;
+	struct smcinvoke_pending_fd pending[OBJECT_COUNTS_MAX_OO];
+	size_t nr_pending = 0, inmsg_size, nr_args, i;
 
 	if (_IOC_SIZE(cmd) != sizeof(req)) {
 		pr_err("command size for invoke req is invalid\n");
@@ -1158,7 +960,7 @@ static long process_invoke_req(struct file *filp, unsigned int cmd,
 		return -EFAULT;
 	}
 
-	if (req.argsize != sizeof(union smcinvoke_arg)) {
+	if ((req.counts & ~0xffffU) || req.argsize != sizeof(union smcinvoke_arg)) {
 		pr_err("arguments size for invoke req is invalid\n");
 		return -EINVAL;
 	}
@@ -1179,78 +981,55 @@ static long process_invoke_req(struct file *filp, unsigned int cmd,
 		}
 	}
 
-	/*
-	 * TZ sizes its input buffer expectations from this length: the reference
-	 * implementation on this platform passes 0xb000 bytes for every invoke
-	 * (measured with kprobe on a working Android: pa_in=0xb6c09000
-	 * sz_in=0xb000 pa_out=0xb6c14000 sz_out=0x8000).  Handing it the bare
-	 * message size made the second callback of a start fail with BADOBJ.
-	 */
-	inmsg_size = compute_in_msg_size(&req, args_buf);
-	if (inmsg_size < SMCINVOKE_IN_BUF_SIZE)
-		inmsg_size = SMCINVOKE_IN_BUF_SIZE;
-	ret = smcinvoke_alloc_shm(&in_shm, inmsg_size);
-	if (ret) {
-		ret = -ENOMEM;
-		pr_err("shm alloc failed for in msg in invoke req\n");
-		goto out;
-	}
-	in_msg = in_shm.vaddr;
-
-	ret = smcinvoke_alloc_shm(&out_shm, SMCINVOKE_OUT_BUF_SIZE);
-	if (ret) {
-		ret = -ENOMEM;
-		pr_err("shm alloc failed for out msg in invoke req\n");
-		goto out;
-	}
-	out_msg = out_shm.vaddr;
-
-	ret = marshal_in_invoke_req(&req, args_buf, tzobj->tzhandle,
-				    in_msg, in_shm.size);
-	if (ret) {
-		pr_err("failed to marshal in invoke req, ret :%d\n", ret);
-		goto out;
-	}
-
-	ret = smcinvoke_scm_call(&in_shm, &out_shm, &req.result,
-				 &response_type);
-	if (!ret)
-		tz_acked = true;
-
-	/* On success TZ owns responsibility to release local object refs */
-	if (!tz_acked)
-		goto out;
-
-	/* if invoke op resulted in an err, no need to marshal out */
-	if (!req.result) {
-		/*
-		 * The vendor driver reads the response out of the *in* buffer:
-		 * the SMC is bidirectional and TZ writes its reply back over
-		 * the message it consumed.  Try out first (some TZ builds do
-		 * that), then fall back to in when no object came back.
-		 */
-		ret = marshal_out_invoke_req(out_msg, out_shm.size,
-					     &req, args_buf, tzobj);
-		if (!ret && has_zero_oo(&req, args_buf))
-			ret = marshal_out_invoke_req(in_shm.vaddr, in_shm.size,
-						     &req, args_buf, tzobj);
-		if (ret)
-			goto out;
-
-		ret = copy_to_user(u64_to_user_ptr(req.args), args_buf,
-				   nr_args * req.argsize);
-		if (ret)
-			goto out;
-	}
-
-	/* copy result of invoke op back to user */
-	ret = copy_to_user((void __user *)arg, &req, sizeof(req));
+	ret = compute_in_msg_size(&req, args_buf, &inmsg_size);
 	if (ret)
 		goto out;
+	ret = smcinvoke_alloc_shm(&in_shm, inmsg_size);
+	if (ret)
+		goto out;
+	ret = smcinvoke_alloc_shm(&out_shm, SMCINVOKE_OUT_BUF_SIZE);
+	if (ret)
+		goto out;
+	ret = marshal_in_invoke_req(&req, args_buf, tzobj->tzhandle,
+				    in_shm.vaddr, in_shm.size);
+	if (ret)
+		goto out;
+	while (nr_pending < OBJECT_COUNTS_NUM_OO(req.counts)) {
+		ret = prepare_object_fd(&pending[nr_pending],
+					SMCINVOKE_OBJ_TYPE_TZ_OBJ, SMCINVOKE_TZ_OBJ_NULL);
+		if (ret)
+			goto out;
+		nr_pending++;
+	}
+
+	ret = smcinvoke_scm_call(&in_shm, &out_shm, &req.result);
+	if (ret)
+		goto out;
+
+	/* QTEE updates the original message. out_shm is for callbacks only. */
+	if (!req.result) {
+		ret = marshal_out_invoke_req(&in_shm, &req, args_buf, pending);
+		if (ret)
+			goto out;
+		if (nr_args && copy_to_user(u64_to_user_ptr(req.args), args_buf,
+					    nr_args * req.argsize)) {
+			ret = -EFAULT;
+			goto out;
+		}
+	}
+
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		ret = -EFAULT;
 
 out:
-	if (ret)
-		pr_err("invoke returning with ret = %ld\n", ret);
+	for (i = 0; i < nr_pending; i++) {
+		if (!ret && !req.result) {
+			fd_install(pending[i].fd, pending[i].file);
+		} else {
+			put_unused_fd(pending[i].fd);
+			fput(pending[i].file);
+		}
+	}
 
 	smcinvoke_free_shm(&in_shm);
 	smcinvoke_free_shm(&out_shm);
@@ -1263,7 +1042,7 @@ static long process_server_req(struct file *filp, unsigned int cmd,
 {
 	struct smcinvoke_server server_req = {0};
 	struct smcinvoke_server_info *server_info = NULL;
-	s32 server_fd = SMCINVOKE_USERSPACE_OBJ_NULL;
+	struct smcinvoke_pending_fd server;
 	int ret;
 
 	if (_IOC_SIZE(cmd) != sizeof(server_req)) {
@@ -1282,6 +1061,7 @@ static long process_server_req(struct file *filp, unsigned int cmd,
 	if (!server_info)
 		return -ENOMEM;
 
+	kref_init(&server_info->refs);
 	server_info->cb_buf_size = server_req.cb_buf_size;
 	server_info->next_txn_id = 0;
 	INIT_LIST_HEAD(&server_info->reqs);
@@ -1293,8 +1073,8 @@ static long process_server_req(struct file *filp, unsigned int cmd,
 	list_add_tail(&server_info->node, &g_servers);
 	mutex_unlock(&g_smcinvoke_lock);
 
-	ret = get_fd_for_obj(SMCINVOKE_OBJ_TYPE_SERVER,
-			     server_info->server_id, &server_fd);
+	ret = prepare_object_fd(&server, SMCINVOKE_OBJ_TYPE_SERVER,
+				server_info->server_id);
 	if (ret) {
 		mutex_lock(&g_smcinvoke_lock);
 		list_del(&server_info->node);
@@ -1304,7 +1084,8 @@ static long process_server_req(struct file *filp, unsigned int cmd,
 	}
 
 	/* server fd handed back as the ioctl return value */
-	return server_fd;
+	fd_install(server.fd, server.file);
+	return server.fd;
 }
 
 static long process_accept_req(struct file *filp, unsigned int cmd,
@@ -1353,68 +1134,55 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 
 	if (!user_args.has_resp) {
 		struct smcinvoke_tzcb_req *r;
+		struct smcinvoke_cb_txn *candidate;
+		int err;
 
-		/*
-		 * Block until a request shows up, like the vendor driver does.
-		 * Returning early makes the library's accept threads give up
-		 * and the callback is then never answered.
-		 */
-		if (wait_event_interruptible(srv->req_wq,
-					     !list_empty(&srv->reqs) ||
-					     srv->defunct))
-			return -ERESTARTSYS;
-
-		mutex_lock(&g_smcinvoke_lock);
-		{
-			struct smcinvoke_cb_txn *t;
-
-			list_for_each_entry(t, &srv->reqs, node) {
-				if (t->state == CB_TXN_QUEUED) {
-					t->state = CB_TXN_TAKEN;
-					txn = t;
+		if (!ubuf || !ulen)
+			return -EINVAL;
+		/* A taken or completed entry must not wake another worker. */
+		for (;;) {
+			err = wait_event_interruptible(srv->req_wq,
+					READ_ONCE(srv->queued) || READ_ONCE(srv->defunct));
+			if (err)
+				return err;
+			mutex_lock(&g_smcinvoke_lock);
+			if (srv->defunct) {
+				mutex_unlock(&g_smcinvoke_lock);
+				return -ENODEV;
+			}
+			list_for_each_entry(candidate, &srv->reqs, node) {
+				if (candidate->state == CB_TXN_QUEUED) {
+					txn = candidate;
 					break;
 				}
 			}
+			if (txn)
+				break;
+			mutex_unlock(&g_smcinvoke_lock);
 		}
-		if (txn && (!ubuf || !ulen)) {
-			txn = NULL;
-		} else if (txn) {
-			struct smcinvoke_tzcb_req *rq = txn->req;
 
-			if (tzcb_to_user(rq, txn->req_len, ubuf, ulen))
-				txn = NULL;
+		r = txn->req;
+		err = tzcb_to_user(r, txn->req_len, ubuf, ulen);
+		if (!err) {
+			user_args = (struct smcinvoke_accept) {
+				.argsize = argsize,
+				.txn_id = txn->txn_id,
+				.cbobj_id = -2 - (s64)TZHANDLE_GET_OBJID(r->hdr.tzhandle),
+				.result = r->result,
+				.op = r->hdr.op,
+				.counts = r->hdr.counts,
+				.buf_len = txn->req_len,
+				.buf_addr = ubuf,
+			};
+			if (copy_to_user((void __user *)arg, &user_args, sizeof(user_args)))
+				err = -EFAULT;
 		}
-		if (txn) {
-			r = txn->req;
-			memset(&user_args, 0, sizeof(user_args));
-			user_args.argsize = argsize;
-			user_args.txn_id = txn->txn_id;
-			/*
-			 * Userspace identifies the target object with the same
-			 * handle it used on the way in: -2 - objid for a local
-			 * callback object.  Leaving this at 0 makes the library
-			 * answer OBJECT_ERROR_BADOBJ.
-			 */
-			user_args.cbobj_id =
-				-2 - (s64)TZHANDLE_GET_OBJID(r->hdr.tzhandle);
-			user_args.result = r->result;
-			user_args.op = r->hdr.op;
-			user_args.counts = r->hdr.counts;
-			user_args.buf_len = txn->req_len;
-			user_args.buf_addr = ubuf;
+		if (!err) {
+			txn->state = CB_TXN_TAKEN;
+			WRITE_ONCE(srv->queued, srv->queued - 1);
 		}
 		mutex_unlock(&g_smcinvoke_lock);
-
-		if (!txn)
-			return -EAGAIN;
-
-		if (copy_to_user((void __user *)arg, &user_args,
-				 sizeof(user_args)))
-			return -EFAULT;
-
-		pr_info("accept: handed txn=%u op=0x%x to userspace\n",
-			user_args.txn_id, user_args.op);
-		return 0;
+		return err;
 	}
 
 	/* has_resp: the userspace answer to an earlier request. */
@@ -1425,7 +1193,7 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 	}
 	if (&txn->node == &srv->reqs) {
 		mutex_unlock(&g_smcinvoke_lock);
-		pr_err("accept: no txn %u\n", user_args.txn_id);
+		pr_err("accept: no txn %llu\n", user_args.txn_id);
 		return -EINVAL;
 	}
 	/*
@@ -1436,7 +1204,7 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 	 */
 	if (txn->state != CB_TXN_TAKEN) {
 		mutex_unlock(&g_smcinvoke_lock);
-		pr_info("accept: txn %u already answered, ignoring\n",
+		pr_debug("accept: txn %llu already answered, ignoring\n",
 			user_args.txn_id);
 		return 0;
 	}
@@ -1448,11 +1216,11 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 			return -EFAULT;
 		}
 	}
-	txn->state = CB_TXN_DONE;
+	WRITE_ONCE(txn->state, CB_TXN_DONE);
 	mutex_unlock(&g_smcinvoke_lock);
 
 	wake_up_interruptible_all(&srv->rsp_wq);
-	pr_info("accept: txn=%u answered\n", user_args.txn_id);
+	pr_debug("accept: txn=%llu answered\n", user_args.txn_id);
 	return 0;
 }
 
@@ -1465,7 +1233,7 @@ static long smcinvoke_ioctl(struct file *filp, unsigned int cmd,
 	case SMCINVOKE_IOCTL_INVOKE_REQ:	/* 0xc0209801 */
 		ret = process_invoke_req(filp, cmd, arg);
 		break;
-	case SMCINVOKE_IOCTL_ACCEPT_REQ:	/* 0xc0209802 */
+	case SMCINVOKE_IOCTL_ACCEPT_REQ:	/* 0xc0389802 */
 		ret = process_accept_req(filp, cmd, arg);
 		break;
 	case SMCINVOKE_IOCTL_SERVER_REQ:	/* 0xc0109803 */
@@ -1508,7 +1276,7 @@ static void smcinvoke_release_tz_object(struct smcinvoke_shm *in_shm,
 	*(struct smcinvoke_msg_hdr *)in_shm->vaddr = (struct smcinvoke_msg_hdr){
 		tzhandle, OBJECT_OP_RELEASE, 0};
 
-	smcinvoke_scm_call(in_shm, out_shm, &result, NULL);
+	smcinvoke_scm_call(in_shm, out_shm, &result);
 }
 
 static int smcinvoke_release(struct inode *nodp, struct file *filp)
@@ -1519,27 +1287,9 @@ static int smcinvoke_release(struct inode *nodp, struct file *filp)
 	if (!file_data)
 		return 0;
 
-	/*
-	 * Objects TZ handed this file must go back before the early returns
-	 * below - the main device file *is* the root object, so it would
-	 * otherwise skip every cleanup step.
-	 */
-	if (file_data->nobjs &&
-	    !smcinvoke_alloc_shm(&in_shm, SMCINVOKE_TZ_MIN_BUF_SIZE) &&
-	    !smcinvoke_alloc_shm(&out_shm, SMCINVOKE_TZ_MIN_BUF_SIZE)) {
-		u32 k;
-
-		for (k = 0; k < file_data->nobjs; k++)
-			smcinvoke_release_tz_object(&in_shm, &out_shm,
-						    file_data->objs[k]);
-		smcinvoke_free_shm(&out_shm);
-		smcinvoke_free_shm(&in_shm);
-		pr_info("released %u tz objects on close\n", file_data->nobjs);
-	}
-
-	/* Root object is indestructible */
+	/* Empty reservations and the root have no remote reference to drop. */
 	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
-	    file_data->tzhandle == SMCINVOKE_TZ_ROOT_OBJ)
+	    file_data->tzhandle <= SMCINVOKE_TZ_ROOT_OBJ)
 		goto out;
 
 	if (file_data->context_type == SMCINVOKE_OBJ_TYPE_SERVER) {
@@ -1548,22 +1298,14 @@ static int smcinvoke_release(struct inode *nodp, struct file *filp)
 		mutex_lock(&g_smcinvoke_lock);
 		srv = find_server_locked(file_data->server_id);
 		if (srv) {
-			srv->defunct = true;
+			WRITE_ONCE(srv->defunct, true);
 			list_del(&srv->node);
 			wake_up_interruptible_all(&srv->req_wq);
 			wake_up_interruptible_all(&srv->rsp_wq);
 		}
 		mutex_unlock(&g_smcinvoke_lock);
-		if (srv) {
-			struct smcinvoke_cb_txn *t, *n;
-
-			list_for_each_entry_safe(t, n, &srv->reqs, node) {
-				list_del(&t->node);
-				kfree(t->req);
-				kfree(t);
-			}
-			kfree(srv);
-		}
+		if (srv)
+			kref_put(&srv->refs, free_server);
 		goto out;
 	}
 

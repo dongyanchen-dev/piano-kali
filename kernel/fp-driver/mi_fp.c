@@ -1,221 +1,391 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/*
- * mi_fp - Xiaomi fingerprint power/reset glue for the piano board.
- *
- * The sensor sits behind a vendor platform node ("xiaomi,xiaomi-fp") whose
- * resources are:
- *
- *   fp_3v3_vreg-supply           3v3 rail
- *   pinctrl reset_high/reset_low reset line (gpio73)
- *   pinctrl irq_default          interrupt line  (gpio85)
- *   netlink-event                25
- *
- * The node lives under /firmware/piano-stock-overlay/target in the live DT,
- * which is not a simple-bus, so the kernel never creates a platform device for
- * it. We look it up by compatible and create the device ourselves.
- *
- * The SPI data path is a separate driver (ir_spi); this module only owns the
- * rails and the reset line and exposes /dev/xiaomi-fp with power ioctls.
- */
-
+/* Xiaomi Pad 8 Pro (piano) side fingerprint power, reset and IRQ interface. */
+#include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
-#include <linux/kernel.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
-#include <linux/pinctrl/consumer.h>
-#include <linux/miscdevice.h>
-#include <linux/fs.h>
 #include <linux/uaccess.h>
-#include <linux/slab.h>
-#include <linux/sysfs.h>
-#include <linux/device.h>
+#include <net/net_namespace.h>
+#include <net/netlink.h>
 
-#define DRV_NAME	"xiaomi-fp"
+/* Control requests made by the piano Goodix HAL. */
+#define GF_INIT             _IOR('g', 0, __u8)
+#define GF_EXIT             _IO('g', 1)
+#define GF_RESET            _IO('g', 2)
+#define GF_ENABLE_IRQ       _IO('g', 3)
+#define GF_DISABLE_IRQ      _IO('g', 4)
+#define GF_ENABLE_SPI_CLK   _IOW('g', 5, __u32)
+#define GF_DISABLE_SPI_CLK  _IO('g', 6)
+#define GF_POWER_ON         _IOW('g', 7, __u8)
+#define GF_POWER_OFF        _IOW('g', 8, __u8)
+#define GF_GET_FW_INFO      _IOR('g', 11, __u8)
+#define GF_CHIP_INFO        _IOW('g', 13, __u8[8])
+#define GF_REQUEST_RESOURCE _IO('g', 37)
+#define GF_IRQ_EVENT        1
+#define PIANO_NL_ROUTE      25
 
-#define FP_IOC_MAGIC		0xF9
-#define FP_IOC_ENABLE_POWER	_IO(FP_IOC_MAGIC, 1)
-#define FP_IOC_DISABLE_POWER	_IO(FP_IOC_MAGIC, 2)
-#define FP_IOC_ENABLE_SPI_CLK	_IO(FP_IOC_MAGIC, 3)
-#define FP_IOC_DISABLE_SPI_CLK	_IO(FP_IOC_MAGIC, 4)
-#define FP_IOC_RESET_HIGH	_IO(FP_IOC_MAGIC, 5)
-#define FP_IOC_RESET_LOW	_IO(FP_IOC_MAGIC, 6)
-
-struct mi_fp {
-	struct device *dev;
-	struct regulator *vreg;
-	struct pinctrl *pinctrl;
-	struct pinctrl_state *st_high;
-	struct pinctrl_state *st_low;
+struct piano_fp {
+	struct kref refs;
 	struct miscdevice misc;
+	struct regulator *vdd;
+	struct gpio_desc *reset;
+	struct sock *nl;
+	struct pid *owner;
+	u32 portid;
+	int irq;
 	bool powered;
+	bool irq_enabled;
+	atomic64_t irq_count;
 };
 
-static struct mi_fp *g_fp;
+/* The vendor ABI has a single fixed device name and netlink protocol. */
+static DEFINE_MUTEX(fp_lock);
+static struct piano_fp *active_fp;
 
-static int mi_fp_power(struct mi_fp *fp, bool on)
+static void fp_free(struct kref *refs)
 {
-	int ret = 0;
+	struct piano_fp *fp = container_of(refs, struct piano_fp, refs);
 
-	if (!fp->vreg)
-		return 0;
-	if (on == fp->powered)
-		return 0;
+	kfree(fp);
+}
 
-	if (on)
-		ret = regulator_enable(fp->vreg);
+static void fp_subscribe(struct sk_buff *skb)
+{
+	struct piano_fp *fp;
+
+	if (!nlmsg_ok(nlmsg_hdr(skb), skb->len))
+		return;
+
+	/* The HAL binds its process ID, then sends a registration datagram.
+	 * Only the process holding the exclusive device fd can subscribe.
+	 */
+	mutex_lock(&fp_lock);
+	fp = active_fp;
+	if (fp && fp->owner == task_tgid(current) &&
+	    NETLINK_CB(skb).portid == task_tgid_vnr(current))
+		WRITE_ONCE(fp->portid, NETLINK_CB(skb).portid);
+	mutex_unlock(&fp_lock);
+}
+
+static irqreturn_t fp_irq_thread(int irq, void *data)
+{
+	struct piano_fp *fp = data;
+	u32 portid = READ_ONCE(fp->portid);
+	struct sk_buff *skb;
+	struct nlmsghdr *hdr;
+
+	atomic64_inc(&fp->irq_count);
+	if (!portid)
+		return IRQ_HANDLED;
+
+	skb = nlmsg_new(1, GFP_KERNEL);
+	if (!skb)
+		return IRQ_HANDLED;
+	hdr = nlmsg_put(skb, 0, 0, NLMSG_MIN_TYPE, 1, 0);
+	if (!hdr) {
+		kfree_skb(skb);
+		return IRQ_HANDLED;
+	}
+	*(u8 *)nlmsg_data(hdr) = GF_IRQ_EVENT;
+	netlink_unicast(fp->nl, skb, portid, MSG_DONTWAIT);
+	return IRQ_HANDLED;
+}
+
+static void fp_set_irq(struct piano_fp *fp, bool enable)
+{
+	if (fp->irq_enabled == enable)
+		return;
+	if (enable)
+		enable_irq(fp->irq);
 	else
-		ret = regulator_disable(fp->vreg);
+		disable_irq(fp->irq);
+	fp->irq_enabled = enable;
+}
 
+static int fp_power_off(struct piano_fp *fp)
+{
+	int ret, reset_ret;
+
+	fp_set_irq(fp, false);
+	if (!fp->powered)
+		return 0;
+	reset_ret = gpiod_set_value_cansleep(fp->reset, 1);
+	ret = regulator_disable(fp->vdd);
 	if (!ret)
-		fp->powered = on;
-	return ret;
+		fp->powered = false;
+	return ret ?: reset_ret;
 }
 
-static long mi_fp_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+static int fp_power_on(struct piano_fp *fp)
 {
-	struct mi_fp *fp = g_fp;
+	int ret;
 
-	if (!fp)
-		return -ENODEV;
-
-	switch (cmd) {
-	case FP_IOC_ENABLE_POWER:
-		return mi_fp_power(fp, true);
-	case FP_IOC_DISABLE_POWER:
-		return mi_fp_power(fp, false);
-	case FP_IOC_ENABLE_SPI_CLK:
-	case FP_IOC_DISABLE_SPI_CLK:
+	if (fp->powered)
 		return 0;
-	case FP_IOC_RESET_HIGH:
-		if (!fp->pinctrl || !fp->st_high)
-			return -ENODEV;
-		return pinctrl_select_state(fp->pinctrl, fp->st_high);
-	case FP_IOC_RESET_LOW:
-		if (!fp->pinctrl || !fp->st_low)
-			return -ENODEV;
-		return pinctrl_select_state(fp->pinctrl, fp->st_low);
-	default:
-		return -ENOTTY;
-	}
-}
-
-static const struct file_operations mi_fp_fops = {
-	.owner		= THIS_MODULE,
-	.unlocked_ioctl	= mi_fp_ioctl,
-	.compat_ioctl	= mi_fp_ioctl,
-	.llseek		= noop_llseek,
-};
-
-static ssize_t fp_powered_show(struct device *dev, struct device_attribute *a,
-			  char *buf)
-{
-	return sysfs_emit(buf, "%d\n", g_fp && g_fp->powered);
-}
-static DEVICE_ATTR_RO(fp_powered);
-
-static struct attribute *mi_fp_attrs[] = { &dev_attr_fp_powered.attr, NULL };
-ATTRIBUTE_GROUPS(mi_fp);
-
-static int mi_fp_probe(struct platform_device *pdev)
-{
-	struct mi_fp *fp;
-	long err;
-
-	if (g_fp) {
-		dev_info(&pdev->dev, "already up\n");
-		return 0;
-	}
-
-	fp = devm_kzalloc(&pdev->dev, sizeof(*fp), GFP_KERNEL);
-	if (!fp)
-		return -ENOMEM;
-	fp->dev = &pdev->dev;
-
-	/* 供电：DT 里是 fp_3v3_vreg-supply，名字必须写成 fp_3v3_vreg */
-	fp->vreg = devm_regulator_get_optional(fp->dev, "fp_3v3_vreg");
-	if (IS_ERR(fp->vreg)) {
-		err = PTR_ERR(fp->vreg);
-		dev_info(fp->dev, "no fp_3v3_vreg (%ld), continue\n", err);
-		fp->vreg = NULL;
-	}
-
-	fp->pinctrl = devm_pinctrl_get(fp->dev);
-	if (IS_ERR(fp->pinctrl)) {
-		dev_info(fp->dev, "no pinctrl (%ld)\n", PTR_ERR(fp->pinctrl));
-		fp->pinctrl = NULL;
-	} else {
-		fp->st_high = pinctrl_lookup_state(fp->pinctrl, "reset_high");
-		if (IS_ERR(fp->st_high))
-			fp->st_high = NULL;
-		fp->st_low = pinctrl_lookup_state(fp->pinctrl, "reset_low");
-		if (IS_ERR(fp->st_low))
-			fp->st_low = NULL;
-	}
-
-	fp->misc.minor = MISC_DYNAMIC_MINOR;
-	fp->misc.name = DRV_NAME;
-	fp->misc.fops = &mi_fp_fops;
-	fp->misc.parent = fp->dev;
-	fp->misc.groups = mi_fp_groups;
-	err = misc_register(&fp->misc);
-	if (err)
-		return err;
-
-	g_fp = fp;
-	dev_info(fp->dev, "ready: vreg=%s pinctrl=%s reset=%s\n",
-		 fp->vreg ? "yes" : "no",
-		 fp->pinctrl ? "yes" : "no",
-		 (fp->st_high && fp->st_low) ? "yes" : "no");
+	ret = gpiod_set_value_cansleep(fp->reset, 1);
+	if (ret)
+		return ret;
+	ret = regulator_enable(fp->vdd);
+	if (ret)
+		return ret;
+	fp->powered = true;
+	msleep(20);
 	return 0;
 }
 
-static void mi_fp_teardown(void)
+static int fp_reset(struct piano_fp *fp)
 {
-	struct mi_fp *fp = g_fp;
+	int ret;
 
-	if (!fp)
-		return;
-	mi_fp_power(fp, false);
-	misc_deregister(&fp->misc);
-	g_fp = NULL;
+	if (!fp->powered)
+		return -EHOSTDOWN;
+	ret = gpiod_set_value_cansleep(fp->reset, 1);
+	if (ret)
+		return ret;
+	usleep_range(5000, 6000);
+	ret = gpiod_set_value_cansleep(fp->reset, 0);
+	if (!ret)
+		msleep(20);
+	return ret;
 }
 
-static int __init mi_fp_init(void)
+static long fp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	struct device_node *np;
-	struct platform_device *pdev;
-	struct platform_device *have;
+	struct piano_fp *fp = file->private_data;
+	u8 chip_info[8];
+	int ret = 0;
 
-	np = of_find_compatible_node(NULL, NULL, "xiaomi,xiaomi-fp");
-	if (!np) {
-		pr_err(DRV_NAME ": no DT node\n");
+	mutex_lock(&fp_lock);
+	if (active_fp != fp) {
+		ret = -ENODEV;
+		goto out;
+	}
+	switch (cmd) {
+	case GF_REQUEST_RESOURCE:
+		/* Probe has acquired and checked all three physical resources. */
+		break;
+	case GF_INIT:
+		ret = put_user((u8)PIANO_NL_ROUTE, (u8 __user *)arg);
+		break;
+	case GF_GET_FW_INFO:
+		/* The stock piano driver returns one zero byte for this legacy
+		 * update flag. Sensor presence is established by the HAL and TA.
+		 */
+		ret = put_user((u8)0, (u8 __user *)arg);
+		break;
+	case GF_ENABLE_SPI_CLK:
+	case GF_DISABLE_SPI_CLK:
+		/* The stock control device only acknowledges these hints.
+		 * No Linux SPI controller belongs to the fingerprint driver.
+		 */
+		break;
+	case GF_CHIP_INFO:
+		/* The vendor library reports metadata here. Do not log it. */
+		if (copy_from_user(chip_info, (void __user *)arg, sizeof(chip_info)))
+			ret = -EFAULT;
+		break;
+	case GF_EXIT:
+		fp_set_irq(fp, false);
+		WRITE_ONCE(fp->portid, 0);
+		break;
+	case GF_RESET:
+		ret = fp_reset(fp);
+		break;
+	case GF_ENABLE_IRQ:
+		fp_set_irq(fp, true);
+		break;
+	case GF_DISABLE_IRQ:
+		fp_set_irq(fp, false);
+		break;
+	case GF_POWER_ON:
+	case _IO('f', 1):
+		ret = fp_power_on(fp);
+		break;
+	case GF_POWER_OFF:
+	case _IO('f', 2):
+		ret = fp_power_off(fp);
+		break;
+	case _IO('f', 5):
+	case _IO('f', 6):
+		ret = fp->powered ? gpiod_set_value_cansleep(fp->reset,
+					cmd == _IO('f', 6)) : -EHOSTDOWN;
+		break;
+	default:
+		ret = -ENOTTY;
+	}
+out:
+	mutex_unlock(&fp_lock);
+	return ret;
+}
+
+static int fp_open(struct inode *inode, struct file *file)
+{
+	struct piano_fp *fp = container_of(file->private_data, struct piano_fp, misc);
+	int ret = 0;
+
+	mutex_lock(&fp_lock);
+	if (active_fp != fp)
+		ret = -ENODEV;
+	else if (fp->owner)
+		ret = -EBUSY;
+	else {
+		kref_get(&fp->refs);
+		fp->owner = get_task_pid(current, PIDTYPE_TGID);
+		file->private_data = fp;
+	}
+	mutex_unlock(&fp_lock);
+	return ret;
+}
+
+static int fp_close(struct inode *inode, struct file *file)
+{
+	struct piano_fp *fp = file->private_data;
+
+	mutex_lock(&fp_lock);
+	if (active_fp == fp && fp_power_off(fp))
+		dev_warn(fp->misc.parent, "failed to power down on close\n");
+	WRITE_ONCE(fp->portid, 0);
+	put_pid(fp->owner);
+	fp->owner = NULL;
+	mutex_unlock(&fp_lock);
+	kref_put(&fp->refs, fp_free);
+	return 0;
+}
+
+static const struct file_operations fp_fops = {
+	.owner = THIS_MODULE,
+	.open = fp_open,
+	.release = fp_close,
+	.unlocked_ioctl = fp_ioctl,
+	.llseek = noop_llseek,
+};
+
+static ssize_t irq_count_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct piano_fp *fp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n", atomic64_read(&fp->irq_count));
+}
+static DEVICE_ATTR_RO(irq_count);
+
+static int fp_probe(struct platform_device *pdev)
+{
+	struct netlink_kernel_cfg cfg = { .input = fp_subscribe };
+	struct device *dev = &pdev->dev;
+	struct gpio_desc *irq_gpio;
+	struct piano_fp *fp;
+	u32 route;
+	int ret;
+
+	if (!of_machine_is_compatible("xiaomi,piano") ||
+	    of_property_read_u32(dev->of_node, "netlink-event", &route) ||
+	    route != PIANO_NL_ROUTE)
 		return -ENODEV;
-	}
-	pr_info(DRV_NAME ": node %pOF\n", np);
 
-	have = of_find_device_by_node(np);
-	if (have) {
-		of_node_put(np);
-		return mi_fp_probe(have);
-	}
-
-	pdev = of_platform_device_create(np, DRV_NAME, NULL);
-	if (!pdev) {
-		of_node_put(np);
+	fp = kzalloc(sizeof(*fp), GFP_KERNEL);
+	if (!fp)
 		return -ENOMEM;
+	kref_init(&fp->refs);
+	/* Require a real provider. A dummy supply cannot power the sensor. */
+	fp->vdd = devm_regulator_get_optional(dev, "vdd");
+	if (IS_ERR(fp->vdd)) {
+		ret = PTR_ERR(fp->vdd);
+		goto put;
 	}
-	return mi_fp_probe(pdev);
+	fp->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(fp->reset)) {
+		ret = PTR_ERR(fp->reset);
+		goto put;
+	}
+	irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
+	if (IS_ERR(irq_gpio)) {
+		ret = PTR_ERR(irq_gpio);
+		goto put;
+	}
+	fp->irq = gpiod_to_irq(irq_gpio);
+	if (fp->irq < 0) {
+		ret = fp->irq;
+		goto put;
+	}
+
+	fp->nl = netlink_kernel_create(&init_net, route, &cfg);
+	if (!fp->nl) {
+		ret = -EADDRINUSE;
+		goto put;
+	}
+	ret = request_threaded_irq(fp->irq, NULL, fp_irq_thread,
+				   IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				   "xiaomi-fp", fp);
+	if (ret)
+		goto release_nl;
+
+	platform_set_drvdata(pdev, fp);
+	ret = device_create_file(dev, &dev_attr_irq_count);
+	if (ret)
+		goto release_irq;
+	fp->misc.minor = MISC_DYNAMIC_MINOR;
+	fp->misc.name = "xiaomi-fp";
+	fp->misc.fops = &fp_fops;
+	fp->misc.parent = dev;
+	fp->misc.mode = 0600;
+	ret = misc_register(&fp->misc);
+	if (ret) {
+		device_remove_file(dev, &dev_attr_irq_count);
+		goto release_irq;
+	}
+	mutex_lock(&fp_lock);
+	active_fp = fp;
+	mutex_unlock(&fp_lock);
+	return 0;
+
+release_irq:
+	free_irq(fp->irq, fp);
+release_nl:
+	netlink_kernel_release(fp->nl);
+put:
+	kref_put(&fp->refs, fp_free);
+	return dev_err_probe(dev, ret, "fingerprint resources unavailable\n");
 }
 
-static void __exit mi_fp_exit(void)
+static void fp_remove(struct platform_device *pdev)
 {
-	mi_fp_teardown();
+	struct piano_fp *fp = platform_get_drvdata(pdev);
+
+	misc_deregister(&fp->misc);
+	device_remove_file(&pdev->dev, &dev_attr_irq_count);
+	mutex_lock(&fp_lock);
+	active_fp = NULL;
+	if (fp_power_off(fp))
+		dev_warn(&pdev->dev, "failed to power down on removal\n");
+	mutex_unlock(&fp_lock);
+	free_irq(fp->irq, fp);
+	netlink_kernel_release(fp->nl);
+	kref_put(&fp->refs, fp_free);
 }
 
-module_init(mi_fp_init);
-module_exit(mi_fp_exit);
+static const struct of_device_id fp_match[] = {
+	{ .compatible = "xiaomi,piano-fingerprint" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, fp_match);
 
-MODULE_DESCRIPTION("Xiaomi fingerprint power/reset glue (piano)");
+static struct platform_driver fp_driver = {
+	.probe = fp_probe,
+	.remove = fp_remove,
+	.driver = {
+		.name = "piano-fingerprint",
+		.of_match_table = fp_match,
+	},
+};
+module_platform_driver(fp_driver);
+
 MODULE_LICENSE("GPL");
+MODULE_AUTHOR("piano");
+MODULE_DESCRIPTION("Xiaomi Pad 8 Pro side fingerprint power, reset and IRQ");

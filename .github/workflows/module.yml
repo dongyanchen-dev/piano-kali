@@ -1,20 +1,24 @@
 name: module
 
-# Fast path for out-of-tree driver work: builds a single module against a
-# pristine v7.4-rc4 tree configured with the exact config the tablet runs.
+# Fast path for out-of-tree driver work against a pristine v7.4-rc4 tree.
+# The quick build produces diagnostics. The full kernel job checks modpost
+# against the platform's actual exports and includes Module.symvers.
 # The full kernel build takes ~70 minutes; this takes ~10.
 
 on:
   push:
     paths:
       - 'kernel/smcinvoke-direct/**'
+      - 'kernel/fp-driver/**'
       - 'kernel/module-build.config'
+      - 'tests/piano-goodix-hal.c'
+      - 'tests/check-kylin-biometric-abi.c'
       - '.github/workflows/module.yml'
   workflow_dispatch:
     inputs:
       module:
-        description: 'Module source file name (in kernel/smcinvoke-direct)'
-        default: 'smcinvoke.c'
+        description: 'Module source file name (empty builds the fingerprint pair)'
+        default: ''
 
 concurrency:
   group: module-${{ github.ref }}
@@ -24,24 +28,75 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  hal-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the tablet HAL check for ARM64 Bionic
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p hal-out
+          "$toolchain/aarch64-linux-android30-clang" -std=c11 -Wall -Wextra -Werror \
+            -O2 -fPIE -pie -Wl,-z,relro,-z,now tests/piano-goodix-hal.c \
+            -ldl -o hal-out/piano-goodix-hal
+          "$toolchain/llvm-readelf" -h hal-out/piano-goodix-hal | grep -F AArch64
+          cd hal-out
+          sha256sum piano-goodix-hal > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: piano-goodix-hal-arm64
+          path: hal-out/
+          if-no-files-found: error
+
+  kylin-abi:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+      - name: Install ABI check dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libusb-1.0-0-dev libglib2.0-dev libsqlite3-dev pkg-config
 
+      - name: Check the Kylin biometric driver ABI against the tablet
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/kylin-bio"
+          mkdir -p "$sdk"
+          cd "$sdk"
+          curl -fsSL --proto '=https' --retry 2 --max-time 90 -o headers.deb \
+            'https://archive.openkylin.top/openkylin/pool/main/b/biometric-authentication/libbiometric-dev_0.9.63kord3~rc20-ok5_arm64.deb'
+          echo '1cde4a804e0f13600ff3577d1c4d00aafacf21689eaf9608b7b68d1626294e9c  headers.deb' | sha256sum -c -
+          dpkg-deb -x headers.deb sdk
+          clang -std=gnu11 -Wall -Wextra -Werror -fsyntax-only \
+            -isystem sdk/usr/include/libbiometric \
+            $(pkg-config --cflags glib-2.0 gio-2.0 libusb-1.0 sqlite3) \
+            "$GITHUB_WORKSPACE/tests/check-kylin-biometric-abi.c"
+
+  build:
+    runs-on: ubuntu-24.04-arm
+    env:
+      LOCALVERSION: ''
+    steps:
+      - uses: actions/checkout@v4
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
-            lz4 xz-utils zstd cpio kmod python3 git
+            lz4 xz-utils zstd cpio kmod python3 git clang lld llvm
 
       - name: Cache kernel tree
         id: ktree
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ktree
-          key: ktree-v7.4-rc4-${{ hashFiles('kernel/module-build.config') }}
+          key: ktree-llvm-v7.4-rc4-${{ hashFiles('kernel/module-build.config') }}
 
       - name: Prepare kernel tree
         run: |
@@ -51,34 +106,48 @@ jobs:
               https://github.com/torvalds/linux.git "$K"
           fi
           cd "$K"
+          test "$(git rev-parse HEAD)" = b6a9fa34ce4187cb69d3c588a4bbffc31ce5db8f
           cp "$GITHUB_WORKSPACE/kernel/module-build.config" .config
-          make olddefconfig
-          make modules_prepare -j"$(nproc)"
+          make LLVM=1 olddefconfig
+          make LLVM=1 modules_prepare -j"$(nproc)"
+          test "$(make -s LLVM=1 kernelrelease)" = 7.4.0-rc4-piano9
 
       - name: Build module
+        env:
+          REQUESTED_MODULE: ${{ github.event.inputs.module }}
         run: |
-          MOD="${{ github.event.inputs.module }}"
-          MOD="${MOD:-smcinvoke.c}"
           K="${{ runner.temp }}/ktree"
           OUT="$GITHUB_WORKSPACE/out"
           mkdir -p "$OUT"
-          # module sources live in a couple of places; find the one asked for
-          SRC=""
-          for d in kernel/smcinvoke-direct kernel/fp-driver kernel/drivers; do
-              [ -f "$d/$MOD" ] && SRC="$d/$MOD" && break
+          modules=(smcinvoke.c mi_fp.c)
+          if [[ -n "$REQUESTED_MODULE" ]]; then
+            [[ "$REQUESTED_MODULE" =~ ^[A-Za-z0-9_-]+\.c$ ]] || exit 1
+            modules=("$REQUESTED_MODULE")
+          fi
+          for mod in "${modules[@]}"; do
+            src=""
+            for d in kernel/smcinvoke-direct kernel/fp-driver kernel/drivers; do
+              if [ -f "$d/$mod" ]; then src="$d/$mod"; break; fi
+            done
+            [ -n "$src" ] || { echo "::error::no source for $mod"; exit 1; }
+            cp "$src" "$OUT/"
+            printf 'obj-m += %s.o\n' "${mod%.c}" >> "$OUT/Kbuild"
           done
-          [ -n "$SRC" ] || { echo "::error::no source for $MOD"; exit 1; }
-          echo "building $SRC"
-          cp "$SRC" "$OUT/"
-          BASE="${MOD%.c}"
-          printf 'obj-m := %s.o\n' "$BASE" > "$OUT/Makefile"
           # Module.symvers is not generated by modules_prepare, so every
           # kernel symbol looks undefined to modpost - downgrade to warnings.
-          make -C "$K" M="$OUT" KBUILD_MODPOST_WARN=1 modules -j"$(nproc)"
-          ls -la "$OUT"/*.ko
+          make -C "$K" M="$OUT" LLVM=1 W=1 KBUILD_MODPOST_WARN=1 modules -j"$(nproc)"
+          cd "$OUT"
+          for mod in "${modules[@]}"; do
+            ko="${mod%.c}.ko"
+            test -s "$ko"
+            modinfo -F vermagic "$ko" | grep -F '7.4.0-rc4-piano9 '
+          done
+          sha256sum *.ko > SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: qsee-loader-module
-          path: ${{ github.workspace }}/out/*.ko
+          name: piano-rc4-test-modules
+          path: |
+            out/*.ko
+            out/SHA256SUMS
           if-no-files-found: error

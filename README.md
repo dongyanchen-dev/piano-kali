@@ -17,7 +17,7 @@
 | 槽位 | B 槽（`boot_b` / `init_boot_b` / `vendor_boot_b`），A 槽保留 Android |
 | 根分区 | `linux_rootfs`（`/dev/block/sda36`），cmdline `root=PARTLABEL=linux_rootfs` |
 
-当前真机运行：`Linux 7.4.0-rc2-piano9`（在设备上用 LLVM 17 本地编译，`Image` 41 MB）。
+指纹移植的真机基线为 `Linux 7.4.0-rc4-piano9`（2026-12-13，ARM64）。
 
 ---
 
@@ -26,6 +26,8 @@
 | 路径 | 用途 | 参与构建 |
 |---|---|---|
 | `kernel/patches/` | 我们的内核补丁（基于 `PIANO_BASE` 之后） | ✅ |
+| `kernel/fp-driver/` | 侧边指纹的电源、复位、中断和板级设备树 | ✅ |
+| `kernel/smcinvoke-direct/smcinvoke.c` | 通过内核 Qualcomm SCM 接口传输 QTEE 请求 | ✅ |
 | `kernel/dtb-inputs/stock-base.dtb` | 原厂 `boot_b` 的 FDT（1.3 MB） | ✅ 参考真值 |
 | `kernel/dtb-inputs/piano-stock-overlay.dtb` | 原厂 `dtbo_b` 的完整 FDT（706 KB） | ✅ 参考真值 |
 | `kernel/vendor_boot/` | `vendor_boot` 1.0 payload | ✅ |
@@ -72,7 +74,7 @@
 Actions → **kernel** → Run workflow
 
 ```
-kver        v7.4-rc3
+kver        v7.4-rc4
 piano_ref   1c21cb9895d69c1c5e83ceae68952fedf522644a
 fast_only   false
 ```
@@ -131,6 +133,39 @@ arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dtb   # ≈145 KB
 所以：**改 DTS 编出的 DTB，目前没有可靠途径交给 ABL 使用。** 要改运行时设备树，需要先搞清 ABL 的 dtbo 合并规则（可能需要 base + overlay 分离，或特定 `dtb_id`）。
 
 ---
+
+## 侧边指纹的构建与验收
+
+当前构建基线为 `v7.4-rc4`。工作流将 `kernel/fp-driver/mi_fp.c` 复制到
+`drivers/misc/`，并在桌面版 DTS 末尾包含 `piano-fingerprint.dtsi`。
+补丁 0005 注册 Kconfig 和 Makefile。出厂 DTBO 保持隔离，活动硬件节点
+`/soc@0/xiaomi_fingerprint` 直接引用 PM8550 B 的 LDO9、TLMM 73 和 85。
+出厂电压为 3.3 V，主线 PLDO 的步进为 8 mV，候选板级配置允许 3.296–3.300 V。
+
+完整构建会检查两个模块、保存 `Module.symvers` 及其 SHA-256，并在合并出厂
+配置后执行 `python3 tools/check-piano-fingerprint.py out/dtb-prepared/stock-overlay-simulated.dtb`。
+在 `fix/piano-fingerprint` 分支上，构建产物从 Actions 下载。部署时使用同一次
+完整构建的内核、设备树和模块，保留上一套可启动产物供回退。
+
+快速流程 `module` 的输入留空时编译 `mi_fp` 和 `smcinvoke`，并附带
+`SHA256SUMS`。快速构建缺少设备对应的完整符号表，仅供诊断。更新硬件模块时，
+在平板上用出厂库验证打开、上电、复位、固件状态查询、断电和关闭。
+
+同一流程的 `kylin-abi` 检查使用已校验的 openKylin 开发包，在 ARM64 上对照平板
+的驱动与应用接口版本、设备结构大小及各回调位置。`hal-check` 用 Android NDK
+交叉编译 `piano-goodix-hal-arm64`。在平板上校验产物哈希后，通过现有 Bionic
+加载器运行检查。先使用 `--inspect` 确认原厂 HMI 身份和接口版本，再使用
+`--open` 检查设备请求与厂商会话的打开、关闭。真机测试需设置超时和进程退出清理。
+这两项都只覆盖初始化阶段，录入和匹配另行验收。
+
+验收分三步进行。先确认设备节点和实际电源供应，检查设备的 `irq_count`
+能否随按压增长。再由厂商 HAL 确认中断、供电、复位和 TA 交互。最后在
+麒麟生物特征管理工具中使用测试手指录入、验证，并核对另一根手指会被拒绝。
+2026-12-13 平板临时传输版本已加载 `gfpia` 并关闭句柄。运行时设备树与首版
+硬件模块已注册 L9B 和 IRQ。复位后观测到 52 次 IRQ 和 52 条通知。原厂库的
+设备打开、上电、复位、断电和关闭成功，固件状态请求返回 ENOTTY。按出厂模块
+补充的单字节固件更新标志、时钟提示和芯片信息接口待云端构建和真机验证。
+真人按压及麒麟录入、匹配验收仍待完成。
 
 ## 真机数据（实测）
 

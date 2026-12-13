@@ -11,10 +11,12 @@ name: kernel
 # what scripts/build-kali.sh consumes through PIANO_KERNEL_DIR.
 on:
   push:
-    branches: [kylin-kernel]
+    branches: [kylin-kernel, fix/piano-fingerprint]
     paths:
       - kernel/patches/**
       - kernel/smcinvoke-direct/**
+      - kernel/fp-driver/**
+      - tools/check-piano-fingerprint.py
       - tools/apply-gpu-reclaim-fixes.py
       - .github/workflows/kernel.yml
   workflow_dispatch:
@@ -260,7 +262,18 @@ jobs:
           fi
           echo "local fixes applied"
 
-      - name: Install smcinvoke driver directly (patch hunks were malformed)
+      - name: Connect the piano fingerprint sensor to the Linux device tree
+        run: |
+          set -eu
+          board=piano/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-desktop.dts
+          test -f "$board"
+          cp kernel/fp-driver/mi_fp.c piano/drivers/misc/mi_fp.c
+          cp kernel/fp-driver/piano-fingerprint.dtsi "$(dirname "$board")/"
+          printf '\n#include "piano-fingerprint.dtsi"\n' >> "$board"
+          grep -q '^config MI_FP$' piano/drivers/misc/Kconfig
+          grep -Fq '$(CONFIG_MI_FP)' piano/drivers/misc/Makefile
+
+      - name: Install smcinvoke driver directly
         run: |
           # The smcinvoke build-system patch kept failing git apply (hunk
           # context mismatch on the CI runner). Copy the driver file and append
@@ -284,7 +297,7 @@ jobs:
               src = f.read()
           if "config SMCINVOKE" not in src:
               with open(path, "a") as f:
-                  f.write('\nconfig SMCINVOKE\n\ttristate "Qualcomm SMC Invoke driver (smcinvoke)"\n\tdepends on QCOM_SCM\n\thelp\n\t  Minimal port: /dev/smcinvoke char device + INVOKE_REQ (0xc0209801),\n\t  SERVER_REQ (0xc0109803), ACCEPT_REQ (0xc0209802) ioctls. SMC via\n\t  qcom_scm_qtee_invoke_smc() (function ID 0x12820602, owner 0x82).\n')
+                  f.write('\nconfig SMCINVOKE\n\ttristate "Qualcomm SMC Invoke driver (smcinvoke)"\n\tdepends on QCOM_SCM\n\thelp\n\t  Minimal port: /dev/smcinvoke char device + INVOKE_REQ (0xc0209801),\n\t  SERVER_REQ (0xc0109803), ACCEPT_REQ (0xc0389802) ioctls. Uses the QTEE helpers in QCOM_SCM.\n')
               print("Kconfig: appended")
           else:
               print("Kconfig: already present")
@@ -574,6 +587,7 @@ jobs:
           # kali.config block is merged last, so it has to win here.
           CONFIG_SCSI_UFS_BSG=y
           CONFIG_MI_FP=m
+          CONFIG_SMCINVOKE=m
           # Backlight must be built in: if ktz8866.ko lives in a module and the
           # initramfs does not load it, the panel comes up with no backlight and
           # the tablet looks dead on arrival. piano-desktop-diag.config sets it
@@ -694,6 +708,8 @@ jobs:
           check CONFIG_QCOM_PMIC_GLINK y "PMIC glink built in: the panel rails hang off it"
           check CONFIG_REGMAP_I2C y "I2C register-map support built in"
           check CONFIG_CRYPTO_LIB_SHA256 y "MCA protocol SHA-256 built in"
+          check CONFIG_MI_FP m "piano fingerprint power, reset and IRQ"
+          check CONFIG_SMCINVOKE m "QTEE client transport"
           check CONFIG_LOCALVERSION '"-piano9"' "GPU reclaim fix uses a new module ABI"
           # This build uses unsigned development modules; ensure Kconfig did not
           # re-enable forced signature verification via an imported fragment.
@@ -799,7 +815,7 @@ jobs:
           # transformation, which isolates the stock overlay under a disabled
           # parent, and cross-check that no mainline hardware node moved.
           sudo apt-get install -y --no-install-recommends \
-            python3-libfdt libfdt-dev git build-essential || true
+            device-tree-compiler python3-libfdt libfdt-dev git build-essential || true
           # Insurance: if the distro package is unavailable, pylibfdt provides
           # the same "libfdt" module for prepare-boot-dtb.py.
           python3 -c 'import libfdt' 2>/dev/null ||
@@ -831,6 +847,8 @@ jobs:
             --stock-overlay ../kernel/dtb-inputs/piano-stock-overlay.dtb \
             --ufdt ../ufdt_apply_overlay \
             --output ../out/dtb-prepared
+          python3 ../tools/check-piano-fingerprint.py \
+            ../out/dtb-prepared/stock-overlay-simulated.dtb
           cp ../out/dtb-prepared/piano-boot.dtb ../out/sm8750-piano.dtb
           # Gate on the manifest the preparer writes: it only reports success
           # after applying the stock overlay under the disabled parent and
@@ -842,6 +860,14 @@ jobs:
           if [ "${{ github.event.inputs.fast_only }}" != "true" ]; then
             make LLVM=1 modules_install INSTALL_MOD_PATH=../out/modules INSTALL_MOD_STRIP=1
             find ../out/modules -type l -delete
+            test -s Module.symvers
+            cp Module.symvers ../out/
+            for module in mi_fp smcinvoke; do
+              find ../out/modules -type f -name "$module.ko*" -print -quit | grep -q . || {
+                echo "::error::missing $module in installed modules"
+                exit 1
+              }
+            done
           fi
           ccache -s | head -5
 
@@ -874,6 +900,8 @@ jobs:
                          ('Image', 'config', 'sm8750-piano.dtb')},
               'hardware_validation': 'NOT_PERFORMED',
           }
+          if (out / 'Module.symvers').is_file():
+              record['sha256']['Module.symvers'] = digest(out / 'Module.symvers')
           (out / 'kernel-build-manifest.json').write_text(
               json.dumps(record, indent=2) + '\n')
           print(json.dumps(record, indent=2))
@@ -888,7 +916,7 @@ jobs:
       # untars into inputs/kernel (kernel-release, Image, config, dtb-prepared/,
       # modules/) and what scripts/mk-bootimg.sh reads back.
       - name: Publish the kernel as a release asset
-        if: always() && hashFiles('out/Image') != ''
+        if: success() && github.ref == 'refs/heads/kylin-kernel' && hashFiles('out/Image') != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -896,8 +924,9 @@ jobs:
           cd out
           KREL=$(tr -d '[:space:]' < kernel-release)
           TARBALL="piano-kernel-$KREL.tar.gz"
-          tar -czf "$TARBALL" Image kernel-release config dtb-prepared modules \
-            kernel-build-manifest.json
+          files=(Image kernel-release config dtb-prepared modules kernel-build-manifest.json)
+          if [ -s Module.symvers ]; then files+=(Module.symvers); fi
+          tar -czf "$TARBALL" "${files[@]}"
           sha256sum "$TARBALL" > "$TARBALL.sha256"
           cat "$TARBALL.sha256"
           TAG="kernel-$KREL-b${GITHUB_RUN_NUMBER}"
@@ -913,11 +942,10 @@ jobs:
               echo "::warning::release publish failed; falling back to the artifact upload"
             }
 
-      # Kept as a best-effort path only: quota exhaustion must not turn a
-      # successful compile into a red run.
+      # Test branches only deliver artifacts. A missing test artifact must be visible.
       - uses: actions/upload-artifact@v4
-        continue-on-error: true
-        if: always() && hashFiles('out/Image') != ''
+        continue-on-error: ${{ github.ref == 'refs/heads/kylin-kernel' }}
+        if: success() && hashFiles('out/Image') != ''
         with:
           name: kernel-${{ env.KVER }}-piano
           path: out/
