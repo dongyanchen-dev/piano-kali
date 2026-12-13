@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang pkg-config libglib2.0-dev libusb-1.0-0-dev libsqlite3-dev
+            clang binutils pkg-config libglib2.0-dev libusb-1.0-0-dev libsqlite3-dev
 
       - name: Fetch pinned OpenKylin biometric headers
         shell: bash
@@ -51,8 +51,8 @@ jobs:
           clang -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC -shared \
             $inc $pkgs integrations/openkylin/piano_goodix/bridge.c \
             -o out/libpiano_goodix_bridge.so
-          llvm-nm -D --defined-only out/piano_goodix.so | grep -w ops_configure
-          llvm-nm -D --defined-only out/libpiano_goodix_bridge.so | grep -w piano_goodix_bridge
+          readelf -Ws out/piano_goodix.so | grep -w ops_configure
+          readelf -Ws out/libpiano_goodix_bridge.so | grep -w piano_goodix_bridge
 
       - name: Build Bionic helper
         shell: bash
