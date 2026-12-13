@@ -8,10 +8,14 @@
  * without the corresponding HAL notification.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,8 +26,6 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
-#include <dlfcn.h>
-#include <dirent.h>
 
 #define HAL_PATH "libgf_hal.so"
 #define SOCKET_PATH "/run/piano-fingerprint/goodix.sock"
@@ -148,6 +150,7 @@ struct helper {
     const struct hw_module *module;
     struct fingerprint_device *dev;
     pthread_mutex_t lock;
+    pthread_mutex_t op_lock;
     pthread_cond_t cond;
     enum event_kind event;
     int error;
@@ -156,14 +159,6 @@ struct helper {
 };
 
 static struct helper hel;
-
-static uint64_t mono_ms(void)
-{
-    struct timespec ts;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-}
 
 static int executable_pointer(const void *ptr)
 {
@@ -363,7 +358,6 @@ static int select_group(int uid, int idx, char *path, size_t size)
 static int do_enroll(int uid, int idx)
 {
     char path[256];
-    uint64_t challenge;
     int ret;
 
     if (open_device())
@@ -372,8 +366,7 @@ static int do_enroll(int uid, int idx)
     if (ret)
         return ret;
     reset_event();
-    challenge = hel.dev->pre_enroll(hel.dev);
-    (void)challenge;
+    (void)hel.dev->pre_enroll(hel.dev);
     ret = hel.dev->enroll(hel.dev, NULL, (uint32_t)uid, WAIT_SECONDS);
     if (ret < 0)
         return ret;
@@ -459,9 +452,8 @@ static int do_stop(int timeout_ms)
     ret = hel.dev->cancel(hel.dev);
     if (ret < 0)
         return ret;
-    if (timeout_ms < 0)
-        timeout_ms = 0;
-    usleep((useconds_t)timeout_ms * 1000);
+    if (timeout_ms > 0)
+        usleep((useconds_t)timeout_ms * 1000);
     return 0;
 }
 
@@ -475,120 +467,151 @@ static void write_reply(int fd, const char *fmt, ...)
     len = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (len > 0)
-        write(fd, buf, (size_t)len);
+        (void)write(fd, buf, (size_t)len);
 }
 
-static void handle_client(int fd)
+struct client_arg {
+    int fd;
+};
+
+static void *client_thread(void *opaque)
 {
+    struct client_arg *arg = opaque;
+    FILE *in = fdopen(arg->fd, "re");
     char line[384];
+    char cmd[32];
+    int a1 = 0, a2 = 0, a3 = 0;
+    int value = 0;
+    int ret;
 
-    if (!fgets(line, sizeof(line), stdin))
-        return;
-}
-
-static void serve(int fd)
-{
-    (void)fd;
+    if (!in)
+        goto out_fd;
+    if (!fgets(line, sizeof(line), in)) {
+        fclose(in);
+        goto out;
+    }
+    if (sscanf(line, "%31s %d %d %d", cmd, &a1, &a2, &a3) < 1) {
+        write_reply(arg->fd, "ERR %d\n", EINVAL);
+        fclose(in);
+        goto out;
+    }
+    if (!strcmp(cmd, "PING")) {
+        pthread_mutex_lock(&hel.op_lock);
+        ret = open_device();
+        pthread_mutex_unlock(&hel.op_lock);
+        write_reply(arg->fd, "V %d\n", ret ? 0 : 1);
+    } else if (!strcmp(cmd, "OPEN")) {
+        pthread_mutex_lock(&hel.op_lock);
+        ret = open_device();
+        pthread_mutex_unlock(&hel.op_lock);
+        write_reply(arg->fd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
+    } else if (!strcmp(cmd, "CLOSE")) {
+        pthread_mutex_lock(&hel.op_lock);
+        close_device();
+        pthread_mutex_unlock(&hel.op_lock);
+        write_reply(arg->fd, "OK\n");
+    } else if (!strcmp(cmd, "ENROLL")) {
+        pthread_mutex_lock(&hel.op_lock);
+        ret = do_enroll(a1, a2);
+        pthread_mutex_unlock(&hel.op_lock);
+        write_reply(arg->fd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
+    } else if (!strcmp(cmd, "VERIFY")) {
+        pthread_mutex_lock(&hel.op_lock);
+        ret = do_verify(a1, a2);
+        pthread_mutex_unlock(&hel.op_lock);
+        if (!ret)
+            write_reply(arg->fd, "V 0\n");
+        else if (ret == 1)
+            write_reply(arg->fd, "V 1\n");
+        else
+            write_reply(arg->fd, "ERR %d\n", -ret);
+    } else if (!strcmp(cmd, "IDENTIFY")) {
+        pthread_mutex_lock(&hel.op_lock);
+        ret = do_identify(a1, a2, a3, &value);
+        pthread_mutex_unlock(&hel.op_lock);
+        if (!ret)
+            write_reply(arg->fd, "V %d\n", value);
+        else if (ret == 1)
+            write_reply(arg->fd, "V -1\n");
+        else
+            write_reply(arg->fd, "ERR %d\n", -ret);
+    } else if (!strcmp(cmd, "STOP")) {
+        ret = do_stop(a1);
+        write_reply(arg->fd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
+    } else if (!strcmp(cmd, "REMOVE")) {
+        pthread_mutex_lock(&hel.op_lock);
+        ret = do_remove(a1, a2, a3);
+        pthread_mutex_unlock(&hel.op_lock);
+        write_reply(arg->fd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
+    } else if (!strcmp(cmd, "CAPTURE")) {
+        write_reply(arg->fd, "ERR %d\n", ENOSYS);
+    } else {
+        write_reply(arg->fd, "ERR %d\n", EINVAL);
+    }
+    fclose(in);
+out:
+    free(arg);
+    return NULL;
+out_fd:
+    close(arg->fd);
+    free(arg);
+    return NULL;
 }
 
 static int run_server(void)
 {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    int fd, cfd;
-    char line[384];
+    int fd;
+    int ret;
 
-    mkdir_p("/run/piano-fingerprint");
+    ret = mkdir_p("/run/piano-fingerprint");
+    if (ret)
+        return ret;
     unlink(SOCKET_PATH);
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -errno;
     strcpy(addr.sun_path, SOCKET_PATH);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
-        chmod(SOCKET_PATH, 0600) || listen(fd, 4)) {
-        int ret = -errno;
-
+        chmod(SOCKET_PATH, 0600) || listen(fd, 8)) {
+        ret = -errno;
         close(fd);
         unlink(SOCKET_PATH);
         return ret;
     }
     for (;;) {
-        FILE *in;
-        char cmd[32];
-        int a1 = 0, a2 = 0, a3 = 0;
-        int value = 0;
-        int ret;
+        struct client_arg *arg;
+        pthread_t thread;
+        int cfd = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
 
-        cfd = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
         if (cfd < 0)
             continue;
-        in = fdopen(cfd, "re");
-        if (!in) {
+        arg = malloc(sizeof(*arg));
+        if (!arg) {
             close(cfd);
             continue;
         }
-        if (!fgets(line, sizeof(line), in)) {
-            fclose(in);
+        arg->fd = cfd;
+        if (pthread_create(&thread, NULL, client_thread, arg)) {
+            close(cfd);
+            free(arg);
             continue;
         }
-        if (sscanf(line, "%31s %d %d %d", cmd, &a1, &a2, &a3) < 1) {
-            write_reply(cfd, "ERR %d\n", EINVAL);
-            fclose(in);
-            continue;
-        }
-        if (!strcmp(cmd, "PING")) {
-            ret = open_device();
-            value = ret ? 0 : 1;
-            write_reply(cfd, "V %d\n", value);
-        } else if (!strcmp(cmd, "OPEN")) {
-            ret = open_device();
-            write_reply(cfd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
-        } else if (!strcmp(cmd, "CLOSE")) {
-            close_device();
-            write_reply(cfd, "OK\n");
-        } else if (!strcmp(cmd, "ENROLL")) {
-            ret = do_enroll(a1, a2);
-            write_reply(cfd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
-        } else if (!strcmp(cmd, "VERIFY")) {
-            ret = do_verify(a1, a2);
-            if (!ret)
-                write_reply(cfd, "V 0\n");
-            else if (ret == 1)
-                write_reply(cfd, "V 1\n");
-            else
-                write_reply(cfd, "ERR %d\n", -ret);
-        } else if (!strcmp(cmd, "IDENTIFY")) {
-            ret = do_identify(a1, a2, a3, &value);
-            if (!ret)
-                write_reply(cfd, "V %d\n", value);
-            else if (ret == 1)
-                write_reply(cfd, "V -1\n");
-            else
-                write_reply(cfd, "ERR %d\n", -ret);
-        } else if (!strcmp(cmd, "STOP")) {
-            ret = do_stop(a1);
-            write_reply(cfd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
-        } else if (!strcmp(cmd, "REMOVE")) {
-            ret = do_remove(a1, a2, a3);
-            write_reply(cfd, ret ? "ERR %d\n" : "OK\n", ret ? -ret : 0);
-        } else if (!strcmp(cmd, "CAPTURE")) {
-            write_reply(cfd, "ERR %d\n", ENOSYS);
-        } else {
-            write_reply(cfd, "ERR %d\n", EINVAL);
-        }
-        fflush(stdout);
-        fclose(in);
+        pthread_detach(thread);
     }
 }
 
 int main(int argc, char **argv)
 {
+    int ret;
+
     (void)argc;
     (void)argv;
     signal(SIGPIPE, SIG_IGN);
     pthread_mutex_init(&hel.lock, NULL);
+    pthread_mutex_init(&hel.op_lock, NULL);
     pthread_cond_init(&hel.cond, NULL);
-    int ret = run_server();
-
+    ret = run_server();
     close_device();
     if (hel.lib)
         dlclose(hel.lib);
