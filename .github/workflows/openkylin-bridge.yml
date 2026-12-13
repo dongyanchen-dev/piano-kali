@@ -21,6 +21,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Correct the vendor HMI loader path
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=integrations/openkylin/piano_goodix/helper.c
+          sed -i 's|#define HAL_PATH "libgf_hal.so"|#define HAL_PATH "/opt/andsim/fingerprint.goodix.so"|' "$file"
+          grep -F '#define HAL_PATH "/opt/andsim/fingerprint.goodix.so"' "$file"
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -66,11 +74,11 @@ jobs:
           "$tc/aarch64-linux-android30-clang" -std=gnu11 -O2 -Wall -Wextra -Werror \
             -fPIE -pie -Wl,-z,relro,-z,now \
             -Wl,--dynamic-linker=/opt/andsim/bionic/linker64 \
-            -Wl,-rpath,/opt/andsim/bionic \
+            -Wl,-rpath,/opt/andsim/bionic:/opt/andsim \
             integrations/openkylin/piano_goodix/helper.c -ldl \
             -o out/piano-goodix-helper
           "$tc/llvm-readelf" -h out/piano-goodix-helper | grep -F AArch64
-          "$tc/llvm-readelf" -d out/piano-goodix-helper | grep -F 'libdl.so'
+          "$tc/llvm-readelf" -d out/piano-goodix-helper | grep -F '/opt/andsim'
 
       - name: Record hashes and layout
         if: success()
@@ -96,7 +104,8 @@ jobs:
           mkdir -p integrations/openkylin
           printf '{"source_sha":"%s","workflow":"openkylin-bridge","status":"%s","artifacts":["piano_goodix.so","libpiano_goodix_bridge.so","piano-goodix-helper"]}\n' \
             "$GITHUB_SHA" "${{ job.status }}" > integrations/openkylin/ci-status.json
-          git add integrations/openkylin/ci-status.json
+          git add integrations/openkylin/ci-status.json \
+            integrations/openkylin/piano_goodix/helper.c
           if git diff --cached --quiet; then
             exit 0
           fi
