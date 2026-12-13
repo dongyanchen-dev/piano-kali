@@ -1,0 +1,118 @@
+name: bootstrap-single-repo
+
+on:
+  push:
+    branches: [merge/single-repo]
+    paths:
+      - '.github/workflows/bootstrap-single-repo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  consolidate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Import source histories and build kylin-next
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --no-tags origin \
+            fix/kylin-fingerprint:refs/remotes/origin/fix/kylin-fingerprint
+          git fetch --no-tags --force \
+            https://github.com/dongyanchen-dev/piano-kylin.git \
+            main:refs/heads/import-piano-kylin-main
+          git fetch --no-tags --force \
+            https://github.com/dongyanchen-dev/android_kernel_xiaomi_sm8750.git \
+            main:refs/heads/import-android-kernel-main
+
+          # Preserve the complete histories in the canonical repository. These
+          # are backups first; they do not become build branches.
+          git push origin \
+            refs/heads/import-piano-kylin-main:refs/heads/archive/piano-kylin-main
+          git push origin \
+            refs/heads/import-android-kernel-main:refs/heads/archive/android-kernel-main
+
+          tmp="$RUNNER_TEMP/consolidate"
+          rm -rf "$tmp"
+          mkdir -p "$tmp"
+          git worktree add --detach "$tmp/kylin" refs/heads/import-piano-kylin-main
+          git worktree add --detach "$tmp/fp" refs/remotes/origin/fix/kylin-fingerprint
+          git worktree add --detach "$tmp/android" refs/heads/import-android-kernel-main
+
+          next="$tmp/kylin"
+          fp="$tmp/fp"
+          android="$tmp/android"
+
+          # piano-kylin/main is the correct Kylin userland build. Replace its
+          # older kernel directory with the canonical Android kernel extraction,
+          # then overlay the newer fingerprint branch.
+          rm -rf "$next/kernel"
+          cp -a "$android/kernel" "$next/kernel"
+          cp -a "$fp/kernel/." "$next/kernel/"
+
+          mkdir -p "$next/.github/workflows" "$next/tools" "$next/tests"
+          cp -a "$fp/.github/workflows/kernel.yml" "$next/.github/workflows/"
+          cp -a "$fp/.github/workflows/module.yml" "$next/.github/workflows/"
+          cp -a "$fp/.github/workflows/openkylin-fingerprint.yml" "$next/.github/workflows/"
+          cp -a "$fp/.github/workflows/openkylin-bridge.yml" "$next/.github/workflows/"
+          cp -a "$fp/tools/." "$next/tools/"
+          cp -a "$fp/tests/." "$next/tests/"
+          cp -a "$fp/integrations/openkylin" "$next/integrations/"
+          cp -a "$fp/docs/fingerprint-integration.md" "$next/docs/"
+
+          # Keep unique material from the old kernel-only repository available
+          # while its full history remains in archive/android-kernel-main.
+          mkdir -p "$next/legacy/android-kernel"
+          cp -a "$android/README.md" "$next/legacy/android-kernel/README.md"
+          cp -a "$android/usr" "$next/legacy/android-kernel/usr"
+          cp -a "$android/docs" "$next/legacy/android-kernel/docs"
+          cp -a "$android/patches" "$next/legacy/android-kernel/patches"
+          cp -a "$android/reference" "$next/legacy/android-kernel/reference"
+
+          python3 - "$next/configs/piano.json" <<'PY'
+          import json, sys
+          path = sys.argv[1]
+          data = json.load(open(path, encoding='utf-8'))
+          data.setdefault('kernel', {})['origin'] = \
+              'dongyanchen-dev/piano-kali kylin-next'
+          with open(path, 'w', encoding='utf-8') as stream:
+              json.dump(data, stream, indent=2, ensure_ascii=False)
+              stream.write('\n')
+          PY
+
+          cat > "$next/docs/REPO-CONSOLIDATION.md" <<'EOF'
+          # Single-repository consolidation
+
+          Canonical repository: `dongyanchen-dev/piano-kali`.
+
+          | Branch | Role |
+          | --- | --- |
+          | `main` | Kali userland |
+          | `kylin` | current Kylin branch, kept until `kylin-next` is validated |
+          | `kylin-next` | merged Kylin userland + canonical kernel + fingerprint work |
+          | `archive/piano-kylin-main` | full history of `dongyanchen-dev/piano-kylin` |
+          | `archive/android-kernel-main` | full history of `dongyanchen-dev/android_kernel_xiaomi_sm8750` |
+
+          `kylin-next` starts from `piano-kylin/main`, takes the kernel tree and
+          patches from `android_kernel_xiaomi_sm8750/main`, overlays the newer
+          fingerprint branch, and leaves the old `piano-kylin` and kernel-only
+          repositories untouched.
+
+          The old repositories may be archived only after both Kylin and kernel
+          workflows build from `kylin-next` and the tablet validation result is
+          recorded.
+          EOF
+
+          git -C "$next" add -A
+          git -C "$next" commit -m "merge: build unified Kylin branch from three repositories"
+          git -C "$next" push --force-with-lease \
+            origin HEAD:refs/heads/kylin-next
