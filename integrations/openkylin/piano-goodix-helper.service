@@ -1,6 +1,7 @@
 [Unit]
 Description=Piano Goodix fingerprint HAL bridge
 After=local-fs.target piano-fingerprint.service
+Before=biometric-authentication.service
 Wants=piano-fingerprint.service
 ConditionPathExists=/dev/xiaomi-fp
 
