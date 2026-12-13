@@ -11,13 +11,15 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install build dependencies
         run: |
@@ -81,3 +83,20 @@ jobs:
           name: piano-openkylin-bridge
           path: out/
           if-no-files-found: error
+
+      - name: Record successful cloud build
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p integrations/openkylin
+          printf '{"source_sha":"%s","workflow":"openkylin-bridge","status":"success","artifacts":["piano_goodix.so","libpiano_goodix_bridge.so","piano-goodix-helper"]}\n' \
+            "$GITHUB_SHA" > integrations/openkylin/ci-status.json
+          git add integrations/openkylin/ci-status.json
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "ci: record successful OpenKylin bridge build"
+          git push
