@@ -2,12 +2,12 @@
 /* glibc-side client for the Bionic Goodix helper. */
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -68,6 +68,26 @@ static int write_all(int fd, const void *buf, size_t len)
         }
         if (!n)
             return -EIO;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int read_all(int fd, void *buf, size_t len)
+{
+    char *p = buf;
+
+    while (len) {
+        ssize_t n = read(fd, p, len);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -errno;
+        }
+        if (!n)
+            return -ECONNRESET;
         p += n;
         len -= (size_t)n;
     }
@@ -137,15 +157,13 @@ static int rpc(const char *cmd, int *value)
 
     if (ret)
         return ret;
-    if (value && reply[0] == 'V') {
+    if (value && reply[0] == 'V' && reply[1] == ' ') {
         char *end;
         long parsed;
 
-        if (reply[1] != ' ')
-            return -EPROTO;
         errno = 0;
         parsed = strtol(reply + 2, &end, 10);
-        if (errno || *end)
+        if (errno || *end || parsed < -4096 || parsed > 4096)
             return -EPROTO;
         *value = (int)parsed;
         return 0;
@@ -175,7 +193,7 @@ static int bridge_capture(char **data, size_t *len)
 {
     char reply[64];
     int fd;
-    int written = 0;
+    int size = 0;
     int ret = -EIO;
 
     *data = NULL;
@@ -187,25 +205,21 @@ static int bridge_capture(char **data, size_t *len)
         goto out;
     if (read_line(fd, reply, sizeof(reply)))
         goto out;
-    if (parse_result(reply))
+    if (strncmp(reply, "OK ", 3) || sscanf(reply + 3, "%d", &size) != 1 ||
+        size <= 0 || size > 65536)
         goto out;
-    if (sscanf(reply, "OK %d", &written) != 1 || written <= 0 || written > 65536)
-        goto out;
-    *data = malloc((size_t)written);
+    *data = malloc((size_t)size);
     if (!*data) {
         ret = -ENOMEM;
         goto out;
     }
-    if (read_line(fd, reply, sizeof(reply)))
-        goto fail;
-    if (read(fd, *data, (size_t)written) != written)
-        goto fail;
-    *len = (size_t)written;
+    if (read_all(fd, *data, (size_t)size)) {
+        free(*data);
+        *data = NULL;
+        goto out;
+    }
+    *len = (size_t)size;
     ret = 0;
-    goto out;
-fail:
-    free(*data);
-    *data = NULL;
 out:
     close(fd);
     return ret;
@@ -213,7 +227,7 @@ out:
 
 static int bridge_enroll(int uid, int idx, const char *name)
 {
-    char cmd[320];
+    char cmd[64];
 
     (void)name;
     if (uid < 0 || idx < 0)
@@ -245,9 +259,13 @@ static int bridge_identify(int uid, int start, int end, int *matched)
         return -EINVAL;
     snprintf(cmd, sizeof(cmd), "IDENTIFY %d %d %d", uid, start, end);
     ret = rpc(cmd, &value);
-    if (!ret && matched)
+    if (ret)
+        return ret;
+    if (value < 0)
+        return 1;
+    if (matched)
         *matched = value;
-    return ret;
+    return 0;
 }
 
 static int bridge_stop(int timeout_ms)
