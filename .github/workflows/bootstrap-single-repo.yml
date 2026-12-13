@@ -35,10 +35,11 @@ jobs:
             main:refs/heads/import-android-kernel-main
 
           # Preserve the complete histories in the canonical repository. These
-          # are backups first; they do not become build branches.
-          git push origin \
+          # are backups first; they do not become build branches. They are
+          # exact mirrors, so a rerun may force-update them.
+          git push --force origin \
             refs/heads/import-piano-kylin-main:refs/heads/archive/piano-kylin-main
-          git push origin \
+          git push --force origin \
             refs/heads/import-android-kernel-main:refs/heads/archive/android-kernel-main
 
           tmp="$RUNNER_TEMP/consolidate"
@@ -59,7 +60,8 @@ jobs:
           cp -a "$android/kernel" "$next/kernel"
           cp -a "$fp/kernel/." "$next/kernel/"
 
-          mkdir -p "$next/.github/workflows" "$next/tools" "$next/tests"
+          mkdir -p "$next/.github/workflows" "$next/tools" "$next/tests" \
+            "$next/integrations"
           cp -a "$fp/.github/workflows/kernel.yml" "$next/.github/workflows/"
           cp -a "$fp/.github/workflows/module.yml" "$next/.github/workflows/"
           cp -a "$fp/.github/workflows/openkylin-fingerprint.yml" "$next/.github/workflows/"
@@ -114,5 +116,5 @@ jobs:
 
           git -C "$next" add -A
           git -C "$next" commit -m "merge: build unified Kylin branch from three repositories"
-          git -C "$next" push --force-with-lease \
+          git -C "$next" push --force \
             origin HEAD:refs/heads/kylin-next
