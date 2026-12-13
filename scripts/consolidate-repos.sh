@@ -72,10 +72,11 @@ cp -a "$android/patches/." "$next/kernel/patches/"
 mkdir -p "$next/.github/workflows" "$next/tools" "$next/tests" \
   "$next/integrations" "$next/docs/android-kernel" \
   "$next/scripts/android-kernel"
-cp -a "$fp/.github/workflows/kernel.yml" "$next/.github/workflows/"
-cp -a "$fp/.github/workflows/module.yml" "$next/.github/workflows/"
-cp -a "$fp/.github/workflows/openkylin-fingerprint.yml" "$next/.github/workflows/"
-cp -a "$fp/.github/workflows/openkylin-bridge.yml" "$next/.github/workflows/"
+for workflow in kernel.yml module.yml openkylin-fingerprint.yml openkylin-bridge.yml; do
+  if [ -f "$fp/.github/workflows/$workflow" ]; then
+    cp -a "$fp/.github/workflows/$workflow" "$next/.github/workflows/"
+  fi
+done
 cp -a "$fp/tools/." "$next/tools/"
 cp -a "$fp/tests/." "$next/tests/"
 cp -a "$fp/integrations/openkylin" "$next/integrations/"
