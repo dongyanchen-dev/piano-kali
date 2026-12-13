@@ -13,6 +13,8 @@ permissions:
 jobs:
   consolidate:
     runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,14 +39,37 @@ jobs:
             https://github.com/dongyanchen-dev/android_kernel_xiaomi_sm8750.git \
             main:refs/heads/import-android-kernel-main
 
-          # Preserve complete histories in the canonical repository. These are
-          # exact backup mirrors and may be force-updated by a rerun.
+          # Back up branches already in this repository.
           git push --force origin \
-            refs/heads/import-piano-kylin-main:refs/heads/archive/piano-kylin-main \
-            refs/heads/import-android-kernel-main:refs/heads/archive/android-kernel-main \
             refs/heads/import-kylin-old:refs/heads/archive/kylin-before-merge \
             refs/heads/import-kylin-kernel-old:refs/heads/archive/kylin-kernel-before-merge \
             refs/heads/import-fix-piano-old:refs/heads/archive/fix-piano-fingerprint-before-merge
+
+          # Preserve the complete histories of the two external repositories as
+          # release assets in the canonical repository.
+          archive_tag="repo-archive-b${GITHUB_RUN_NUMBER}"
+          bundles="$RUNNER_TEMP/repo-bundles"
+          rm -rf "$bundles"
+          mkdir -p "$bundles"
+          git clone --mirror -q \
+            https://github.com/dongyanchen-dev/piano-kylin.git \
+            "$bundles/piano-kylin.git"
+          git clone --mirror -q \
+            https://github.com/dongyanchen-dev/android_kernel_xiaomi_sm8750.git \
+            "$bundles/android-kernel.git"
+          git -C "$bundles/piano-kylin.git" bundle create \
+            "$bundles/piano-kylin.bundle" --all
+          git -C "$bundles/android-kernel.git" bundle create \
+            "$bundles/android-kernel.bundle" --all
+          sha256sum "$bundles"/*.bundle > "$bundles/SHA256SUMS"
+          gh release create "$archive_tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Repository archive ${GITHUB_RUN_NUMBER}" \
+            --notes "Complete Git bundles for piano-kylin and android_kernel_xiaomi_sm8750 before consolidation." \
+            "$bundles/piano-kylin.bundle" \
+            "$bundles/android-kernel.bundle" \
+            "$bundles/SHA256SUMS"
 
           tmp="$RUNNER_TEMP/consolidate"
           rm -rf "$tmp"
@@ -79,7 +104,6 @@ jobs:
 
           # The 2026-11-30 kernel-only tree also contains later Kylin userspace
           # work (camera ABI shim, PA/UCM, volume applet, Bluetooth BRAHMA).
-          # Keep those in active locations instead of demoting them to legacy.
           rm -rf "$next/usr"
           cp -a "$android/usr" "$next/usr"
           cp -a "$android/docs/." "$next/docs/android-kernel/"
@@ -100,32 +124,31 @@ jobs:
               stream.write('\n')
           PY
 
-          cat > "$next/docs/REPO-CONSOLIDATION.md" <<'EOF'
+          cat > "$next/docs/REPO-CONSOLIDATION.md" <<EOF
           # Single-repository consolidation
 
-          Canonical repository: `dongyanchen-dev/piano-kali`.
+          Canonical repository: \`dongyanchen-dev/piano-kali\`.
 
-          | Branch | Role |
+          | Ref | Role |
           | --- | --- |
-          | `main` | Kali userland |
-          | `kylin` | current Kylin branch, kept until `kylin-next` is validated |
-          | `kylin-next` | merged Kylin userland + canonical kernel + fingerprint work |
-          | `archive/piano-kylin-main` | full history of `dongyanchen-dev/piano-kylin` |
-          | `archive/android-kernel-main` | full history of `dongyanchen-dev/android_kernel_xiaomi_sm8750` |
-          | `archive/kylin-before-merge` | previous `kylin` branch |
-          | `archive/kylin-kernel-before-merge` | previous `kylin-kernel` branch |
-          | `archive/fix-piano-fingerprint-before-merge` | earlier fingerprint branch |
+          | \`main\` | Kali userland |
+          | \`kylin\` | current Kylin branch, kept until \`kylin-next\` is validated |
+          | \`kylin-next\` | merged Kylin userland + canonical kernel + fingerprint work |
+          | \`archive/kylin-before-merge\` | previous \`kylin\` branch |
+          | \`archive/kylin-kernel-before-merge\` | previous \`kylin-kernel\` branch |
+          | \`archive/fix-piano-fingerprint-before-merge\` | earlier fingerprint branch |
+          | Release \`$archive_tag\` | complete Git bundles of both external repositories |
 
           Source merge order:
 
-          1. `piano-kylin/main` supplies the Kylin ISO/rootfs build.
-          2. `android_kernel_xiaomi_sm8750/main` supplies kernel patches, later
-             camera/audio/Bluetooth userspace work in `usr/`, and documentation.
-          3. `fix/kylin-fingerprint` supplies the latest QTEE, side sensor and
+          1. \`piano-kylin/main\` supplies the Kylin ISO/rootfs build.
+          2. \`android_kernel_xiaomi_sm8750/main\` supplies kernel patches, later
+             camera/audio/Bluetooth userspace work in \`usr/\`, and documentation.
+          3. \`fix/kylin-fingerprint\` supplies the latest QTEE, side sensor and
              openKylin biometric integration.
 
           The old repositories and branches may be removed only after both Kylin
-          and kernel workflows build from `kylin-next` and the tablet validation
+          and kernel workflows build from \`kylin-next\` and the tablet validation
           result is recorded.
           EOF
 
