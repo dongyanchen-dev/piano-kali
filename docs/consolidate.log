@@ -7,11 +7,92 @@ From https://github.com/dongyanchen-dev/piano-kylin
 From https://github.com/dongyanchen-dev/android_kernel_xiaomi_sm8750
  * [new branch]      main       -> import-android-kernel-main
 Everything up-to-date
-https://github.com/dongyanchen-dev/piano-kali/releases/tag/repo-archive-b6
+https://github.com/dongyanchen-dev/piano-kali/releases/tag/repo-archive-b7
 Preparing worktree (detached HEAD 9291eea)
 HEAD is now at 9291eea docs: GPU (XInitThreads) and 4-speaker audio bring-up notes
 Preparing worktree (detached HEAD f89f2bd)
 HEAD is now at f89f2bd openkylin: 让桥接先于指纹认证服务启动
 Preparing worktree (detached HEAD 862b004)
 HEAD is now at 862b004 docs: 声音面板补充外接设备支持（蓝牙实测通过 / USB 自动加载）
-cp: cannot stat '/home/runner/work/_temp/consolidate/fp/.github/workflows/module.yml': No such file or directory
+[detached HEAD 783019f] merge: build unified Kylin branch from three repositories
+ 78 files changed, 35527 insertions(+), 1 deletion(-)
+ create mode 100644 .github/workflows/kernel.yml
+ create mode 100644 .github/workflows/openkylin-bridge.yml
+ create mode 100644 .github/workflows/openkylin-fingerprint.yml
+ create mode 100644 docs/REPO-CONSOLIDATION.md
+ create mode 100644 docs/android-kernel/AUDIO-BT-2026-11-29.md
+ create mode 100644 docs/android-kernel/BLUETOOTH-BRAHMA-2026-11-29.md
+ create mode 100644 docs/android-kernel/BUILD-ENV.md
+ create mode 100644 docs/android-kernel/CAMERA-2026-11-29.md
+ create mode 100644 docs/android-kernel/DEVICE-FACTS.md
+ create mode 100644 docs/android-kernel/DTB-DELIVERY.md
+ create mode 100644 docs/android-kernel/HANDOVER-AUDIO-PANEL.md
+ create mode 100644 docs/android-kernel/ISSUES.md
+ create mode 100644 docs/android-kernel/README.md
+ create mode 100644 docs/android-kernel/REFERENCES.md
+ create mode 100644 docs/android-kernel/SOUND-PANEL-FIX.md
+ create mode 100644 docs/android-kernel/SOUND-PANEL-FIXED.md
+ create mode 100644 docs/android-kernel/STATUS.md
+ create mode 100644 docs/android-kernel/SYSTEM-CAMERA-2026-11-29.md
+ create mode 100644 docs/android-kernel/USERSPACE-FIXES.md
+ create mode 100644 docs/android-kernel/reference/drivers/gpu/drm/panel/panel-xiaomi-p81.c
+ create mode 100644 docs/android-kernel/reference/drivers/gpu/drm/panel/panel-xiaomi-p81/README.md
+ create mode 100644 docs/android-kernel/reference/drivers/gpu/drm/panel/panel-xiaomi-p81/p81-35-02-0b.h
+ create mode 100644 docs/android-kernel/reference/drivers/gpu/drm/panel/panel-xiaomi-p81/p81-35-02-0b.json
+ create mode 100644 docs/android-kernel/reference/dts/gpu-node-reference.dtsi
+ create mode 100644 docs/android-kernel/reference/dts/sm8750-piano.dts
+ create mode 100644 docs/android-kernel/reference/piano-device.json
+ create mode 100644 docs/android-kernel/reference/piano.config.legacy
+ create mode 100644 docs/fingerprint-integration.md
+ create mode 100644 integrations/openkylin/README.md
+ create mode 100644 integrations/openkylin/biometric-drivers.conf.snippet
+ create mode 100644 integrations/openkylin/ci-status.json
+ create mode 100644 integrations/openkylin/install-bridge.sh
+ create mode 100644 integrations/openkylin/install.sh
+ create mode 100644 integrations/openkylin/piano-goodix-helper.service
+ create mode 100644 integrations/openkylin/piano_goodix/bridge.c
+ create mode 100644 integrations/openkylin/piano_goodix/helper.c
+ create mode 100644 integrations/openkylin/piano_goodix/piano_goodix.c
+ create mode 100644 kernel/configs/baseline/kylin-gfb-5.4.18.config
+ create mode 100644 kernel/configs/baseline/openkylin-7.0-next.defconfig
+ create mode 100644 kernel/configs/baseline/openkylin-linux-6.12-next.defconfig
+ create mode 100644 kernel/configs/baseline/openkylin-linux-7.0-next.defconfig
+ create mode 100644 kernel/configs/kylin.config
+ create mode 100644 kernel/configs/piano-desktop-gfb.config
+ create mode 100644 kernel/configs/running-7.4.0-rc2-piano9.config
+ create mode 100644 kernel/patches/0010-bt-hciuart-qca-allow-modular-uart.patch
+ create mode 100644 kernel/patches/0011-btqca-do-not-force-bdaddr-property.patch
+ create mode 100644 kernel/patches/0012-arm64-cpuinfo-export-hardware-line.patch
+ create mode 100644 kernel/patches/0013-dts-piano-max-speed-and-swr2.patch
+ create mode 100644 kernel/patches/0020-btqca-wcn7860-brahma.patch
+ create mode 100644 scripts/android-kernel/build-on-device.sh
+ create mode 100755 scripts/android-kernel/build-volume-applet.sh
+ create mode 100755 scripts/android-kernel/patch-vendor-boot-dtb.sh
+ create mode 100644 usr/99-restart-desktop.sh
+ create mode 100644 usr/audio/fakecard.c
+ create mode 100644 usr/audio/pa-piano-profile.conf
+ create mode 100755 usr/bin/bt-fixaddr.sh
+ create mode 100755 usr/bin/piano-bt-firmware.sh
+ create mode 100755 usr/bin/piano-camera-launch
+ create mode 100755 usr/bin/piano-camera-select
+ create mode 100755 usr/bin/piano-camera-setup.sh
+ create mode 100755 usr/bin/piano-pa
+ create mode 100755 usr/bin/piano-sink-fix.sh
+ create mode 100644 usr/hotspot/hostapd.conf
+ create mode 100755 usr/hotspot/piano-hotspot
+ create mode 100755 usr/hotspot/piano-hotspot-band
+ create mode 100644 usr/kylincamera-shim/kylincamera_shim.cpp
+ create mode 100644 usr/kylincamera-shim/shim.h
+ create mode 100644 usr/src/piano-camera.c
+ create mode 100644 usr/systemd/bt-fixaddr.service
+ create mode 100644 usr/systemd/piano-camera.service
+ create mode 100644 usr/systemd/piano-pa.service
+ create mode 100644 usr/systemd/piano-sink-fix.service
+ create mode 100755 usr/wrappers/nmcli
+ create mode 100755 usr/wrappers/ukui-control-center
+ create mode 100755 usr/xsession.d/95-piano-pa
+ create mode 100755 usr/xsession.d/96-piano-wm
+ create mode 100755 usr/xsession.d/97-piano-tray
+To https://github.com/dongyanchen-dev/piano-kali
+ ! [remote rejected] HEAD -> kylin-next (refusing to allow a GitHub App to create or update workflow `.github/workflows/build.yml` without `workflows` permission)
+error: failed to push some refs to 'https://github.com/dongyanchen-dev/piano-kali'
