@@ -3,6 +3,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+artifacts=${1:-$root}
 prefix=/usr/local/lib/piano-fingerprint
 unit=/etc/systemd/system/piano-goodix-helper.service
 
@@ -11,15 +12,15 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 for file in piano-goodix-helper libpiano_goodix_bridge.so; do
-    if [ ! -s "${2:-$root}/$file" ]; then
-        echo "缺少构建产物: ${2:-$root}/$file" >&2
+    if [ ! -s "$artifacts/$file" ]; then
+        echo "缺少构建产物: $artifacts/$file" >&2
         exit 1
     fi
 done
 
 install -d -m 0700 "$prefix"
-install -m 0755 "${2:-$root}/piano-goodix-helper" "$prefix/piano-goodix-helper"
-install -m 0755 "${2:-$root}/libpiano_goodix_bridge.so" "$prefix/libpiano_goodix_bridge.so"
+install -m 0755 "$artifacts/piano-goodix-helper" "$prefix/piano-goodix-helper"
+install -m 0755 "$artifacts/libpiano_goodix_bridge.so" "$prefix/libpiano_goodix_bridge.so"
 install -m 0644 "$root/piano-goodix-helper.service" "$unit"
 systemctl daemon-reload
 systemctl enable piano-goodix-helper.service
