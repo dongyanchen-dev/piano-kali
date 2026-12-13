@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* glibc-side client for the Bionic Goodix helper. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -7,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -15,6 +17,7 @@
 
 #define BRIDGE_API 1
 #define BRIDGE_SOCKET "/run/piano-fingerprint/goodix.sock"
+#define TEMPLATE_ROOT "/var/lib/piano-fingerprint/templates"
 #define BRIDGE_TIMEOUT_MS 45000
 
 struct piano_bridge {
@@ -286,12 +289,91 @@ static int bridge_remove(int uid, int start, int end)
     return rpc(cmd, NULL);
 }
 
+static int numeric_name(const char *name)
+{
+    char *end;
+
+    if (!name[0])
+        return 0;
+    errno = 0;
+    (void)strtol(name, &end, 10);
+    return !errno && !*end;
+}
+
+static int template_present(const char *uid_path, const char *idx)
+{
+    char path[512];
+    DIR *dir;
+    struct dirent *entry;
+    int found = 0;
+
+    if (snprintf(path, sizeof(path), "%s/%s", uid_path, idx) >=
+        (int)sizeof(path))
+        return 0;
+    dir = opendir(path);
+    if (!dir)
+        return 0;
+    while ((entry = readdir(dir))) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
 static feature_info *bridge_list(int uid, int start, int end)
 {
-    (void)uid;
-    (void)start;
-    (void)end;
-    return NULL;
+    feature_info *head = NULL;
+    feature_info **tail = &head;
+    DIR *users;
+
+    if (start < 0 || end < start)
+        return NULL;
+    users = opendir(TEMPLATE_ROOT);
+    if (!users)
+        return NULL;
+    for (struct dirent *user; (user = readdir(users));) {
+        char user_path[256];
+        DIR *indices;
+        long user_id;
+
+        if (!numeric_name(user->d_name))
+            continue;
+        user_id = strtol(user->d_name, NULL, 10);
+        if (uid >= 0 && user_id != uid)
+            continue;
+        if (snprintf(user_path, sizeof(user_path), "%s/%s", TEMPLATE_ROOT,
+                     user->d_name) >= (int)sizeof(user_path))
+            continue;
+        indices = opendir(user_path);
+        if (!indices)
+            continue;
+        for (struct dirent *index; (index = readdir(indices));) {
+            long index_id;
+            feature_info *info;
+
+            if (!numeric_name(index->d_name))
+                continue;
+            index_id = strtol(index->d_name, NULL, 10);
+            if (index_id < start || index_id > end ||
+                !template_present(user_path, index->d_name))
+                continue;
+            info = bio_sto_new_feature_info((int)user_id,
+                                            BioT_FingerPrint,
+                                            "piano_goodix",
+                                            (int)index_id,
+                                            "Piano fingerprint");
+            if (!info)
+                continue;
+            *tail = info;
+            tail = &info->next;
+        }
+        closedir(indices);
+    }
+    closedir(users);
+    return head;
 }
 
 __attribute__((visibility("default")))
