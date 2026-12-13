@@ -73,30 +73,32 @@ jobs:
           "$tc/llvm-readelf" -d out/piano-goodix-helper | grep -F 'libdl.so'
 
       - name: Record hashes and layout
+        if: success()
         run: |
           file out/*
           sha256sum out/* > out/SHA256SUMS
           cat out/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: piano-openkylin-bridge
           path: out/
           if-no-files-found: error
 
-      - name: Record successful cloud build
-        if: success()
+      - name: Record cloud build result
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           mkdir -p integrations/openkylin
-          printf '{"source_sha":"%s","workflow":"openkylin-bridge","status":"success","artifacts":["piano_goodix.so","libpiano_goodix_bridge.so","piano-goodix-helper"]}\n' \
-            "$GITHUB_SHA" > integrations/openkylin/ci-status.json
+          printf '{"source_sha":"%s","workflow":"openkylin-bridge","status":"%s","artifacts":["piano_goodix.so","libpiano_goodix_bridge.so","piano-goodix-helper"]}\n' \
+            "$GITHUB_SHA" "${{ job.status }}" > integrations/openkylin/ci-status.json
           git add integrations/openkylin/ci-status.json
           if git diff --cached --quiet; then
             exit 0
           fi
-          git commit -m "ci: record successful OpenKylin bridge build"
+          git commit -m "ci: record OpenKylin bridge build result"
           git push
