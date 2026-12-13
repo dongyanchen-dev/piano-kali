@@ -1,0 +1,17 @@
+From https://github.com/dongyanchen-dev/piano-kali
+ * [new branch]      kylin                 -> import-kylin-old
+ * [new branch]      kylin-kernel          -> import-kylin-kernel-old
+ * [new branch]      fix/piano-fingerprint -> import-fix-piano-old
+From https://github.com/dongyanchen-dev/piano-kylin
+ * [new branch]      main       -> import-piano-kylin-main
+From https://github.com/dongyanchen-dev/android_kernel_xiaomi_sm8750
+ * [new branch]      main       -> import-android-kernel-main
+Everything up-to-date
+https://github.com/dongyanchen-dev/piano-kali/releases/tag/repo-archive-b6
+Preparing worktree (detached HEAD 9291eea)
+HEAD is now at 9291eea docs: GPU (XInitThreads) and 4-speaker audio bring-up notes
+Preparing worktree (detached HEAD f89f2bd)
+HEAD is now at f89f2bd openkylin: 让桥接先于指纹认证服务启动
+Preparing worktree (detached HEAD 862b004)
+HEAD is now at 862b004 docs: 声音面板补充外接设备支持（蓝牙实测通过 / USB 自动加载）
+cp: cannot stat '/home/runner/work/_temp/consolidate/fp/.github/workflows/module.yml': No such file or directory
