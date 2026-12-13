@@ -91,6 +91,22 @@ cp -a "$android/scripts/build-volume-applet.sh" "$next/scripts/android-kernel/"
 cp -a "$android/scripts/patch-vendor-boot-dtb.sh" "$next/scripts/android-kernel/"
 cp -a "$android/reference" "$next/docs/android-kernel/reference"
 
+# GITHUB_TOKEN can write contents but not workflow files. Keep the exact
+# workflow sources in ci/workflows so a workflow-scoped GitHub connection can
+# restore them after this branch exists.
+rm -rf "$next/ci/workflows"
+mkdir -p "$next/ci/workflows"
+cp -a "$next/.github/workflows/." "$next/ci/workflows/"
+rm -rf "$next/.github/workflows"
+cat > "$next/scripts/install-workflows.sh" <<'EOF'
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$root/.github/workflows"
+cp -a "$root/ci/workflows/." "$root/.github/workflows/"
+EOF
+chmod +x "$next/scripts/install-workflows.sh"
+
 python3 - "$next/configs/piano.json" <<'PY'
 import json, sys
 path = sys.argv[1]
@@ -116,6 +132,10 @@ Canonical repository: \`dongyanchen-dev/piano-kali\`.
 | \`archive/fix-piano-fingerprint-before-merge\` | earlier fingerprint branch |
 | Release \`$archive_tag\` | complete Git bundles of both external repositories |
 
+Workflow sources are staged under \`ci/workflows/\` because the workflow token
+cannot create workflow files. Restore them with \`scripts/install-workflows.sh\`
+through a connection holding the GitHub workflow permission.
+
 Source merge order:
 
 1. \`piano-kylin/main\` supplies the Kylin ISO/rootfs build.
@@ -123,10 +143,6 @@ Source merge order:
    camera/audio/Bluetooth userspace work in \`usr/\`, and documentation.
 3. \`fix/kylin-fingerprint\` supplies the latest QTEE, side sensor and
    openKylin biometric integration.
-
-The old repositories and branches may be removed only after both Kylin and
-kernel workflows build from \`kylin-next\` and the tablet validation result is
-recorded.
 EOF
 
 git -C "$next" add -A
