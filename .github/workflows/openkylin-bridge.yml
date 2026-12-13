@@ -101,4 +101,4 @@ jobs:
             exit 0
           fi
           git commit -m "ci: record OpenKylin bridge build result"
-          git push
+          git push origin HEAD:fix/kylin-fingerprint
