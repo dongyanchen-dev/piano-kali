@@ -26,7 +26,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git fetch --no-tags origin \
-            fix/kylin-fingerprint:refs/remotes/origin/fix/kylin-fingerprint
+            fix/kylin-fingerprint:refs/remotes/origin/fix/kylin-fingerprint \
+            kylin:refs/heads/import-kylin-old \
+            kylin-kernel:refs/heads/import-kylin-kernel-old \
+            fix/piano-fingerprint:refs/heads/import-fix-piano-old
           git fetch --no-tags --force \
             https://github.com/dongyanchen-dev/piano-kylin.git \
             main:refs/heads/import-piano-kylin-main
@@ -34,12 +37,14 @@ jobs:
             https://github.com/dongyanchen-dev/android_kernel_xiaomi_sm8750.git \
             main:refs/heads/import-android-kernel-main
 
-          # Preserve the complete histories in the canonical repository. These
-          # are exact backup mirrors and may be force-updated by a rerun.
+          # Preserve complete histories in the canonical repository. These are
+          # exact backup mirrors and may be force-updated by a rerun.
           git push --force origin \
-            refs/heads/import-piano-kylin-main:refs/heads/archive/piano-kylin-main
-          git push --force origin \
-            refs/heads/import-android-kernel-main:refs/heads/archive/android-kernel-main
+            refs/heads/import-piano-kylin-main:refs/heads/archive/piano-kylin-main \
+            refs/heads/import-android-kernel-main:refs/heads/archive/android-kernel-main \
+            refs/heads/import-kylin-old:refs/heads/archive/kylin-before-merge \
+            refs/heads/import-kylin-kernel-old:refs/heads/archive/kylin-kernel-before-merge \
+            refs/heads/import-fix-piano-old:refs/heads/archive/fix-piano-fingerprint-before-merge
 
           tmp="$RUNNER_TEMP/consolidate"
           rm -rf "$tmp"
@@ -107,6 +112,9 @@ jobs:
           | `kylin-next` | merged Kylin userland + canonical kernel + fingerprint work |
           | `archive/piano-kylin-main` | full history of `dongyanchen-dev/piano-kylin` |
           | `archive/android-kernel-main` | full history of `dongyanchen-dev/android_kernel_xiaomi_sm8750` |
+          | `archive/kylin-before-merge` | previous `kylin` branch |
+          | `archive/kylin-kernel-before-merge` | previous `kylin-kernel` branch |
+          | `archive/fix-piano-fingerprint-before-merge` | earlier fingerprint branch |
 
           Source merge order:
 
@@ -116,9 +124,9 @@ jobs:
           3. `fix/kylin-fingerprint` supplies the latest QTEE, side sensor and
              openKylin biometric integration.
 
-          The old repositories may be archived only after both Kylin and kernel
-          workflows build from `kylin-next` and the tablet validation result is
-          recorded.
+          The old repositories and branches may be removed only after both Kylin
+          and kernel workflows build from `kylin-next` and the tablet validation
+          result is recorded.
           EOF
 
           git -C "$next" add -A
